@@ -139,6 +139,14 @@ The runner reports declines, crashes, timeouts and empty selections even when it
 | `SERIT_JAVA_OPTS` | JVM options per process | `-XX:+UseParallelGC -XX:MaxRAMPercentage=40` |
 | `SERIT_OPTS` | Extra checker options, such as `-j 4` | None |
 
+## What's the name about?
+
+*serit* is a shorter, simpler form of the Japanese word 成立 (*seiritsu*).
+In mathematics, 定理が成立する (*teiri ga seiritsu suru*) means “the theorem holds.”
+We took our cue from [nanoda](https://github.com/ammkrn/nanoda_lib), another Lean kernel with a Japanese-sounding name.
+
+Of course, the most Japanese thing is that this section was written by AI.
+
 ## License
 
 [Apache License 2.0](LICENSE)
