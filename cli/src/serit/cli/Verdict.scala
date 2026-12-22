@@ -1,6 +1,6 @@
 package serit.cli
 
-import serit.kernel.{Env, KernelError}
+import serit.kernel.{Decl, Env, KernelError}
 import serit.reader.ExportError
 
 /** The Lean Kernel Arena assigns these exit codes to verdicts on a single export file. */
@@ -13,17 +13,42 @@ enum Verdict(val exitCode: Int, val label: String, val reason: Option[String]) d
   case Decline(why: String) extends Verdict(2, "decline", Some(why))
 
 object Verdict:
-  def of(added: Either[ExportError | KernelError, Env]): Verdict = added match
-    case Right(_)                                  => Accept
-    case Left(ExportError.Malformed(line, reason)) => Reject(s"line $line: $reason")
-    case Left(ExportError.Unsupported(line, what)) => Decline(s"line $line: $what is not supported")
-    case Left(error: KernelError)                  =>
-      if error.isInvalid then Reject(describe(error)) else Decline(describe(error))
+  def of(added: Either[ExportError | KernelError, Env]): Verdict =
+    fromContext(added.left.map((_, None)))
 
-  /** Bound the diagnostic length even for a single very large literal. */
+  private[cli] def fromContext(
+      added: Either[Env.Failure[ExportError | KernelError], Env]
+  ): Verdict =
+    added match
+      case Right(_)                                       => Accept
+      case Left((ExportError.Malformed(line, reason), _)) => Reject(shorten(s"line $line: $reason"))
+      case Left((ExportError.Unsupported(line, what), _)) =>
+        Decline(shorten(s"line $line: $what is not supported"))
+      case Left((error: KernelError, owner)) =>
+        val reason = shorten(describe(error, owner))
+        if error.isInvalid then Reject(reason) else Decline(reason)
+
+  /** Keep the reason at the end even if a name or literal fills the whole diagnostic. */
   private val maxMessageLength = 2000
 
-  private def describe(error: KernelError): String =
+  private def shorten(text: String, limit: Int = maxMessageLength): String =
+    if text.length <= limit then text
+    else
+      // Keep UTF-16 surrogate pairs together.
+      def cut(i: Int) = if Character.isLowSurrogate(text.charAt(i)) then i - 1 else i
+      val half = limit / 2 - 1
+      text.take(cut(half)) + "…" + text.drop(cut(text.length - half))
+
+  /** A failure can be anywhere in a mutual block. */
+  private def location(decl: Decl): String = decl match
+    case Decl.Plain(c)            => c.name.toString
+    case Decl.Quot(c)             => c.name.toString
+    case Decl.Inductive(block, _) =>
+      block.types match
+        case first :: _ => s"the inductive block starting with ${first.name}"
+        case Nil        => "an empty inductive block"
+
+  private def describe(error: KernelError, owner: Option[Decl]): String =
     import KernelError.*
     val sentence = error match
       case AlreadyDeclared(name)    => s"$name is declared twice"
@@ -47,6 +72,13 @@ object Verdict:
       case ForeignPrelude(name)             =>
         s"a rule for literals needs $name, which is not declared as in Lean's prelude"
       case ForwardRef(name) => s"$name is used before the declaration that states it"
-    sentence.take(maxMessageLength)
+    error match
+      case AlreadyDeclared(_) | NotAsGenerated(_) | InvalidDeclaration(_, _) |
+          InvalidInductive(_, _) =>
+        sentence
+      case _ =>
+        owner match
+          case Some(decl) => s"in ${shorten(location(decl), maxMessageLength / 2)}, $sentence"
+          case None       => sentence
   end describe
 end Verdict

@@ -18,6 +18,15 @@ enum QuotKind derives CanEqual:
   */
 final case class RecursorRule(ctor: Name, numFields: Int, rhs: Expr) derives CanEqual
 
+/** Format 3.2 supplies feature flags. Format 3.1 reports the computed `isReflexive` bit. */
+enum InductiveInfo derives CanEqual:
+  case Explicit(features: InductiveFlags)
+  case Legacy(isReflexive: Boolean)
+
+  def flags: Option[InductiveFlags] = this match
+    case Explicit(features) => Some(features)
+    case Legacy(_)          => None
+
 /** A constant of the environment. */
 enum Constant derives CanEqual:
   case Axiom(sig: Signature)
@@ -37,7 +46,7 @@ enum Constant derives CanEqual:
       ctors: List[Name],
       numNested: Int,
       isRec: Boolean,
-      isReflexive: Boolean
+      info: InductiveInfo
   )
 
   /** The `index`-th constructor of `induct`. */
@@ -82,5 +91,27 @@ enum Constant derives CanEqual:
 end Constant
 
 object Constant:
+  extension (ind: Inductive)
+    private[kernel] def hasProjections: Boolean = ind.info match
+      case InductiveInfo.Explicit(flags) => flags.hasProjections
+      case InductiveInfo.Legacy(_)       => ind.ctors.sizeIs == 1
+
+    private[kernel] def hasEta: Boolean = ind.info match
+      case InductiveInfo.Explicit(flags) => flags.hasEta
+      case InductiveInfo.Legacy(_) => ind.numIndices == 0 && !ind.isRec && ind.ctors.sizeIs == 1
+
+    /** Lean 4.36 allows even small recursors to compute. */
+    private[kernel] def permitsRecursorReduction: Boolean = ind.info match
+      case InductiveInfo.Explicit(flags) => flags.hasLargeElim
+      case InductiveInfo.Legacy(_)       => true
+
+  extension (rec: Recursor)
+    /** All rules take the parameters, motives and minor premises. Indices precede the major premise
+      * in the recursor type but drop out of the reduct.
+      */
+    private[kernel] def numShared: Int = rec.numParams + rec.numMotives + rec.numMinors
+    private[kernel] def majorIndex: Int = rec.numShared + rec.numIndices
+
   /** Constants checked directly from their declarations. */
   type Plain = Axiom | Definition | Theorem | Opaque
+end Constant

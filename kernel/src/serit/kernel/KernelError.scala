@@ -28,7 +28,7 @@ enum KernelError derives CanEqual:
   case TooDeep
 
   /** A literal rule needs a prelude declaration that is missing or has an unexpected shape. See
-    * `Literals.require` for the distinction between a missing dependency and a failed shortcut.
+    * `Prelude.require` for the distinction between a missing dependency and a failed shortcut.
     */
   case ForeignPrelude(name: Name)
 

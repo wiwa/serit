@@ -1,6 +1,10 @@
 package serit.kernel
 
-class EnvSuite extends munit.FunSuite:
+class EnvSuite extends EnvChecks(Rules.Lean438)
+class LegacyEnvSuite extends EnvChecks(Rules.Lean436)
+
+abstract class EnvChecks(rules: Rules) extends munit.FunSuite:
+  private val initial = Env.empty(rules)
   private type Input = Either[String, Decl]
 
   private def axiom(name: String, tpe: Expr): Input =
@@ -9,14 +13,14 @@ class EnvSuite extends munit.FunSuite:
   private def const(name: String): Expr = Expr.Const(Name(name), Nil)
 
   private def failure(threads: Int)(declarations: Input*): Option[String | KernelError] =
-    Env.empty.add(declarations.iterator, threads).left.toOption
+    initial.add(declarations.iterator, threads).left.toOption
 
   private val p = axiom("p", Expr.Prop)
   private val unknownX = KernelError.UnknownConstant(Name("x"))
 
   for threads <- List(1, 4) do
     test(s"a declaration may use the ones before it, on $threads threads"):
-      val added = Env.empty.add(Iterator(p, axiom("h", const("p"))), threads)
+      val added = initial.add(Iterator(p, axiom("h", const("p"))), threads)
       assert(added.exists(env => env.contains(Name("p")) && env.contains(Name("h"))))
 
     // Lean can reorder these declarations to check x before h.
@@ -77,7 +81,8 @@ class EnvSuite extends munit.FunSuite:
 
     test(s"an inductive declaration states what the kernel generates, on $threads threads"):
       val e = Name("E")
-      val empty = InductiveDecl(Nil, 0, List(InductiveType(e, Expr.Prop, Nil)))
+      val flags = Option.when(rules == Rules.Lean438)(InductiveFlags())
+      val empty = InductiveDecl(Nil, 0, List(InductiveType(e, Expr.Prop, Nil, flags)))
       val extra = Constant.Axiom(Signature(Name("x"), Nil, Expr.Prop))
       assertEquals(
         failure(threads)(Right(Decl.Inductive(empty, Nil))),
@@ -88,4 +93,4 @@ class EnvSuite extends munit.FunSuite:
         Some(KernelError.NotAsGenerated(extra.name))
       )
   end for
-end EnvSuite
+end EnvChecks

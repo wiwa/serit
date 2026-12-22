@@ -59,6 +59,20 @@ class QuotSuite extends munit.FunSuite:
   private def lifted(g: Expr, h: Expr, q: Expr, target: Expr = capA): Expr =
     Expr.const(lift, Level(1), Level(1)).applyTo(List(capA, r, target, g, h, q))
 
+  test("the header determines the universe of Quot, even when Quot.mk comes first"):
+    val flags = InductiveFlags(isK = true, hasLargeElim = true)
+    val modern = withType(Fixture.current, Fixture.withFlags(equality(), flags))
+    val newer = valid(quotients(modern))
+    val latestType = newer.find(_.name == quot).getOrElse(fail("missing Quot"))
+    val ctor = newer.find(_.name == mk).getOrElse(fail("missing Quot.mk"))
+    val next = valid(added(modern, Decl.Quot(ctor), Decl.Quot(latestType)))
+    val alpha = local("α", Sort(u))
+    val relation = arrow(alpha, arrow(alpha, Prop))
+    val expected = Expr.pis(Vector(alpha), arrow(relation, Sort(Level.Max(Level(1), u))))
+    assertEquals(next.get(quot).map(_.sig.tpe), Some(expected))
+    assert(added(modern, typeRecord).isLeft)
+    assert(added(withEq, Decl.Quot(latestType)).isLeft)
+
   test("the four constants, with their kinds and universe parameters"):
     val found = records.map(c => (c.name, c.kind, c.sig.levelParams.length))
     val expected = List(
@@ -77,11 +91,22 @@ class QuotSuite extends munit.FunSuite:
         )
       assert(checked.isRight, s"the type of ${constant.name}: $checked")
 
-  test("there are no quotients without Eq, or with an Eq of another shape"):
-    def refused(env: Env)(using munit.Location): Unit = quotients(env) match
+  test("a missing Eq is a forward reference only if a later declaration supplies it"):
+    val eqName = Name("Eq")
+    val decl = equality()
+    val constants =
+      valid(Checker.run(Fixture.env.stated, decl.levelParams)(Inductive.constants(decl)))
+    val later = Decl.Inductive(decl, constants)
+    for threads <- List(1, 4) do
+      def failure(decls: Decl*) =
+        Fixture.env.add(decls.iterator.map(Right(_)), threads).left.toOption
+      assertEquals(failure(typeRecord), Some(KernelError.UnknownConstant(eqName)))
+      assertEquals(failure(typeRecord, later), Some(KernelError.ForwardRef(eqName)))
+
+  test("a quotient needs Eq to have the right shape"):
+    def refused(env: Env)(using munit.Location): Unit = added(env, typeRecord) match
       case Left(KernelError.InvalidDeclaration(`quot`, _)) => ()
       case other => fail(s"expected the quotient to be refused, got $other")
-    refused(Fixture.env)
     val eqAxiom = Decl.Plain(Constant.Axiom(Signature(Name("Eq"), Nil, Prop)))
     refused(valid(added(Fixture.env, eqAxiom)))
     refused(withType(Fixture.env, equality("other")))

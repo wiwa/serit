@@ -27,6 +27,15 @@ final class Env private (private[kernel] val stated: Stated):
       declarations: Iterator[Either[E, Decl]],
       threads: Int
   ): Either[E | KernelError, Env] =
+    addWithContext(declarations, threads).left.map(_.error)
+
+  /** Keep the failing declaration for diagnostics. Input errors and the final check of the whole
+    * file have no owner.
+    */
+  private[serit] def addWithContext[E](
+      declarations: Iterator[Either[E, Decl]],
+      threads: Int
+  ): Either[Env.Failure[E | KernelError], Env] =
     val checks = Env.Checks(threads)
 
     def remaining: Iterator[Decl] =
@@ -37,15 +46,17 @@ final class Env private (private[kernel] val stated: Stated):
       */
     def explained(prefix: Stated, later: => Iterator[Decl])(
         failure: (KernelError, Decl)
-    ): KernelError = failure match
-      case (error @ KernelError.UnknownConstant(name), failed) =>
-        if failed.names.contains(name) then error // A declaration cannot assume itself.
-        else if prefix.contains(name) || later.exists(_.supplies(name)) then
-          KernelError.ForwardRef(name)
-        else error
-      case (error, _) => error
+    ): Env.Failure[KernelError] =
+      val (error, failed) = failure
+      val cause = error match
+        case KernelError.UnknownConstant(name) if !failed.names.contains(name) =>
+          if prefix.contains(name) || later.exists(_.supplies(name)) then
+            KernelError.ForwardRef(name)
+          else error
+        case _ => error
+      (cause, Some(failed))
 
-    @tailrec def go(prefix: Stated): Either[E | KernelError, Env] =
+    @tailrec def go(prefix: Stated): Either[Env.Failure[E | KernelError], Env] =
       def firstFailure(waiting: Boolean, later: => Iterator[Decl]) =
         checks.firstFailure(waiting).left.map(explained(prefix, later))
       firstFailure(waiting = false, remaining) match
@@ -53,7 +64,7 @@ final class Env private (private[kernel] val stated: Stated):
         case Right(()) if !declarations.hasNext =>
           for
             _ <- firstFailure(waiting = true, Iterator.empty)
-            _ <- prefix.complete
+            _ <- prefix.complete.left.map((_, None))
           yield Env(prefix)
         case Right(()) =>
           // Every queued declaration precedes any failure here.
@@ -62,29 +73,30 @@ final class Env private (private[kernel] val stated: Stated):
             case Left(unreadable) =>
               firstFailure(waiting = true, Iterator.empty) match
                 case Left(earlier) => Left(earlier)
-                case Right(())     => Left(unreadable)
+                case Right(())     => Left((unreadable, None))
             case Right(declaration) =>
-              prefix.stating(declaration) match
+              Decls.prepare(prefix, declaration) match
                 case Left(refused) =>
                   // The refused declaration left the iterator without entering `prefix`.
                   firstFailure(waiting = true, Iterator.single(declaration) ++ remaining) match
                     case Left(earlier) => Left(earlier)
                     case Right(())     =>
                       Left(explained(prefix, remaining)((refused, declaration)))
-                case Right(after) =>
-                  // Using `after` here would allow the declaration to assume itself.
-                  checks.start(declaration)(() => Decls.check(prefix, declaration))
+                case Right((after, deferred)) =>
+                  deferred.foreach(checks.start(declaration))
                   go(after)
       end match
     end go
 
     try go(stated)
     finally checks.close()
-  end add
+  end addWithContext
 end Env
 
 object Env:
-  val empty: Env = Env(Stated.empty)
+  def empty(rules: Rules): Env = Env(Stated.empty(rules))
+
+  private[serit] type Failure[+E] = (error: E, owner: Option[Decl])
 
   /** The caller of [[Env.add]] also needs this stack when it checks quotient constants. */
   val stackBytes: Long = 1L << 30

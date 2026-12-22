@@ -3,7 +3,10 @@ package serit.kernel
 import Expr.{const as _, *}
 import Fixture.*
 
-class ReduceSuite extends munit.FunSuite:
+class ReduceSuite extends ReduceChecks(Fixture.current)
+class LegacyReduceSuite extends ReduceChecks(Fixture.env)
+
+abstract class ReduceChecks(baseEnv: Env) extends Fixture.Checks(baseEnv):
   private def reduced(e: Expr): Check[Expr] = run(Fixture.reduced(e))
 
   /** `f` applied `major` times to `a`, by recursion on `major`. */
@@ -65,4 +68,4 @@ class ReduceSuite extends munit.FunSuite:
     val n = local("n", nat)
     val sum = const("Nat", "add").applyTo(List(n, lit(1)))
     assertEquals(reduced(sum), Right(sum))
-end ReduceSuite
+end ReduceChecks

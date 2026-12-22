@@ -21,18 +21,32 @@ class JsonSuite extends munit.FunSuite:
     )
     assertEquals(Json.parse(text), Right(expected))
 
+  test("keys must be distinct after decoding escapes, even in a nested record"):
+    val alias = "\\u0076alue"
+    for key <- List("value", alias) do
+      val text = s"""{"def":{"value":0,"$key":1}}"""
+      assertEquals(Json.parse(text), Left(Failure.Malformed("duplicate key in a JSON object")))
+
+  test("only JSON whitespace separates tokens"):
+    assertEquals(Json.parse("[\t0,\r 1]"), Right(Arr(List(Num(0), Num(1)))))
+    assert(Json.parse("[0,\u20031]").isLeft)
+
   test("escapes in strings are decoded"):
     assertEquals(Json.parse(""""a\"b\\c\/d\n\té""""), Right(Str("a\"b\\c/d\n\té")))
 
   test("a four-digit escape names a character by its code"):
     assertEquals(Json.parse("\"\\u0041\\u00e9\""), Right(Str("A" + 0xe9.toChar)))
 
-  test("a surrogate pair is one character, and half of one is U+FFFD, as Lean reads it"):
-    assertEquals(Json.parse("\"\\ud83d\\ude00\"").map(_ == Str("😀")), Right(true))
-    assertEquals(Json.parse("\"\\ud83d\""), Right(Str("\ufffd")))
-    assertEquals(Json.parse("\"\\ude00x\""), Right(Str("\ufffdx")))
-    // An unpaired high surrogate must leave the next escape intact.
-    assertEquals(Json.parse("\"\\ud83d\\u0041\""), Right(Str("\ufffdA")))
+  test("the current format rejects unpaired surrogates but accepts U+FFFD and valid pairs"):
+    for text <- List("\"\\ud83d\"", "\"\\ude00x\"", "\"\\ud83d\\u0041\"") do
+      assert(Json.parse(text).isLeft)
+    assertEquals(Json.parse("\"\\ud83d\\ude00\""), Right(Str("😀")))
+    assertEquals(Json.parse("\"\\ufffd\""), Right(Str("�")))
+
+  test("the old parser replaces a lone surrogate and leaves the next escape intact"):
+    assertEquals(Json.parse("\"\\ud83d\"", replaceUnpaired = true), Right(Str("�")))
+    assertEquals(Json.parse("\"\\ude00x\"", replaceUnpaired = true), Right(Str("�x")))
+    assertEquals(Json.parse("\"\\ud83d\\u0041\"", replaceUnpaired = true), Right(Str("�A")))
 
   test("the digits of an escape are ASCII hex digits"):
     // Java accepts Arabic-Indic digits in hex input.

@@ -2,10 +2,10 @@ package serit.cli
 
 import java.io.{IOException, UncheckedIOException}
 import java.nio.file.{Files, Path}
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.tailrec
-import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 import serit.kernel.Env
@@ -30,8 +30,8 @@ object Main:
           number.toIntOption.filter(_ > 0) match
             case Some(n) => go(rest, n)
             case None    => None
-        case file :: Nil => Some(Request(Path.of(file), threads))
-        case _           => None
+        case file :: Nil if file != "-j" => Some(Request(Path.of(file), threads))
+        case _                           => None
     go(args, Runtime.getRuntime.availableProcessors)
 
   def main(args: Array[String]): Unit =
@@ -62,14 +62,28 @@ object Main:
     */
   def check(file: Path, threads: Int): Either[String, Verdict] =
     try
-      Using.resources(Files.newBufferedReader(file), Ahead(parsingThreads)): (reader, ahead) =>
-        val lines = reader.lines().iterator().asScala
-        val declarations = ExportReader.read(lines, Some(ahead))
-        Right(Verdict.of(Env.empty.add(declarations, threads)))
+      val verdict = reportLimits:
+        Using.resources(Files.newInputStream(file), Ahead(parsingThreads)): (input, ahead) =>
+          val result = ExportReader
+            .read(ExportLines(input), Some(ahead))
+            .left
+            .map((_, None))
+            .flatMap: file =>
+              Env.empty(file.rules).addWithContext(file.declarations, threads)
+          Verdict.fromContext(result)
+      Right(verdict)
+    catch case _: IOException | _: UncheckedIOException => Left(s"cannot read the file $file")
+
+  // Construct this before checking starts. Reporting a verdict after heap exhaustion is best effort.
+  private val outOfMemory = Verdict.Decline("ran out of memory")
+
+  /** A worker's failure reaches the reader through Future.get. Let other failures propagate. */
+  private[cli] def reportLimits(check: => Verdict): Verdict =
+    try check
     catch
-      case _: IOException | _: UncheckedIOException => Left(s"cannot read the file $file")
-      // Checker.run handles stack exhaustion in the kernel. Cover the surrounding reader code here.
-      case _: StackOverflowError => Right(Verdict.Decline("the file is nested too deeply to read"))
+      case _: OutOfMemoryError                                                => outOfMemory
+      case e: ExecutionException if e.getCause.isInstanceOf[OutOfMemoryError] => outOfMemory
+      case _: StackOverflowError => Verdict.Decline("the file is nested too deeply to read")
 
   /** If the thread exits without publishing a result, `None` signals an internal failure. */
   private def onDeepStack[A](body: => A): Option[A] =

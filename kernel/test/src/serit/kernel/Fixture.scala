@@ -90,10 +90,13 @@ object Fixture:
   private def broken(error: KernelError): Nothing =
     throw AssertionError(s"the fixture is not valid: $error") // scalafix:ok
 
-  private def added(env: Env, declaration: Decl): Env =
+  def added(env: Env, declaration: Decl): Env =
     env.add(Iterator(Right(declaration)), threads = 1) match
       case Right(next) => next
       case Left(error) => broken(error)
+
+  def withFlags(decl: InductiveDecl, flags: InductiveFlags): InductiveDecl =
+    decl.copy(types = decl.types.map(_.copy(flags = Some(flags))))
 
   /** Use the generated constants as the export's copy when building a valid fixture. */
   def inductive(env: Env, decl: InductiveDecl): Env =
@@ -101,8 +104,20 @@ object Fixture:
       case Right(generated) => added(env, Decl.Inductive(decl, generated))
       case Left(error)      => broken(error)
 
+  /** Tests of inferred features use the Lean 4.36 rules. */
+  val empty: Env = Env.empty(Rules.Lean436)
+
   val env: Env =
-    val types = List(natDecl, oneDecl, prodDecl).foldLeft(Env.empty)(inductive)
+    val types = List(natDecl, oneDecl, prodDecl).foldLeft(empty)(inductive)
+    plain.foldLeft(types)(added)
+
+  /** The same declarations with explicit features, including structures with eta. */
+  val current: Env =
+    val large = InductiveFlags(hasLargeElim = true)
+    val structure = large.copy(hasProjections = true, hasEta = true)
+    val numbers = inductive(Env.empty(Rules.Lean438), withFlags(natDecl, large))
+    val unit = inductive(numbers, withFlags(oneDecl, structure))
+    val types = inductive(unit, withFlags(prodDecl, structure))
     plain.foldLeft(types)(added)
 
   /** Require test terms to pass the usual typing rules before reduction or comparison. */
@@ -119,7 +134,8 @@ object Fixture:
 
   def reduced(e: Expr)(using Checker): Check[Expr] = checked(e).flatMap(whnf)
 
-  /** Runs `body` in the fixture's environment, with the universe parameters `u` and `v`. */
-  def run[A](body: Checker ?=> Check[A]): Check[A] =
-    Checker.run(env.stated, List(Name("u"), Name("v")))(body)
+  /** Run the same judgement tests with either set of inductive declarations. */
+  abstract class Checks(protected val base: Env) extends munit.FunSuite:
+    protected def run[A](body: Checker ?=> Check[A]): Check[A] =
+      Checker.run(base.stated, List(Name("u"), Name("v")))(body)
 end Fixture

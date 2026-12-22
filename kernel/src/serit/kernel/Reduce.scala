@@ -27,7 +27,7 @@ private[kernel] object Reduce:
     whnfCore(e) match
       case Left(error) => Left(error)
       case Right(core) =>
-        Literals.reduceNat(core) match
+        Literals.reduce(core) match
           case Left(error)        => Left(error)
           case Right(Some(value)) => Right(value)
           case Right(None)        =>
@@ -47,9 +47,10 @@ private[kernel] object Reduce:
       yield Unfoldable(head, constant, value)
     case _ => None
 
-  /** Delta reduction requires `definition` to describe the head of `e`. */
+  /** Unfold the head of `e` and substitute its arguments before evaluating the body. */
   def unfold(e: Checked, definition: Unfoldable)(using Checker): Checked =
-    e.reducesTo(atLevelsOf(definition.head, definition.constant, definition.value).applyTo(e.args))
+    val body = atLevelsOf(definition.head, definition.constant, definition.value)
+    e.reducesTo(beta(body, e.args))
 
   /** Share the instantiated body or recursor rule across uses of `c` at the same levels. */
   private def atLevelsOf(head: Const, c: Constant, e: Expr)(using Checker): Expr =
@@ -124,13 +125,14 @@ private[kernel] object Reduce:
 
   /** Field indices start at zero and exclude the constructor's parameters. */
   def field(typeName: Name, index: Int, struct: Checked)(using Checker): Check[Option[Checked]] =
-    // A string literal can hide a structure constructor.
-    val written = struct match
-      case Lit(Literal.Str(_)) => Literals.toConstructor(struct)
-      case _                   => Right(struct)
-    written.map: value =>
+    def fromCtor(value: Checked) =
       constructorApp(value).flatMap: (ctor, args) =>
         if ctor.induct == typeName then args.lift(ctor.numParams + index) else None
+    struct match
+      case Lit(Literal.Str(_)) if stated.rules == Rules.Lean436 =>
+        Literals.legacyConstructor(struct).map(fromCtor)
+      case Lit(value) => Literals.project(typeName, index, value)
+      case _          => Right(fromCtor(struct))
 
   /** Iota reduction for a constructor `C` with rule `rhs`. Here `shared` consists of the
     * parameters, motives and minor premises. The indices locate the major premise and drop out of
@@ -139,25 +141,30 @@ private[kernel] object Reduce:
     * rec shared indices (C params fields) extra  ↦  rhs shared fields extra
     * }}}
     */
-  private def reduceRecursor(
+  def reduceRecursor(
       head: Const,
       rec: Constant.Recursor,
       args: List[Checked]
   )(using Checker): Check[Option[Expr]] =
-    val numShared = rec.numParams + rec.numMotives + rec.numMinors
-    val (beforeMajor, fromMajor) = args.splitAt(numShared + rec.numIndices)
+    val (beforeMajor, fromMajor) = args.splitAt(rec.majorIndex)
     fromMajor match
-      case major :: after if rec.sig.levelParams.length == head.levels.length =>
-        asConstructor(rec, major).map: built =>
-          for
-            (ctor, ctorArgs) <- constructorApp(built)
-            rule <- rec.rules.find(_.ctor == ctor.name)
-            if ctorArgs.length >= rule.numFields
-          yield atLevelsOf(head, rec, rule.rhs)
-            .applyTo(beforeMajor.take(numShared))
-            .applyTo(ctorArgs.takeRight(rule.numFields))
-            .applyTo(after)
+      case major :: after
+          if rec.rules.nonEmpty && rec.sig.levelParams.length == head.levels.length =>
+        // An auxiliary recursor can have rules even when its restored major type forbids them.
+        majorInductive(rec).flatMap(find[Constant.Inductive]) match
+          case Some(ind) if ind.permitsRecursorReduction =>
+            asConstructor(ind, rec, major).map: built =>
+              for
+                (ctor, ctorArgs) <- constructorApp(built)
+                rule <- rec.rules.find(_.ctor == ctor.name)
+                if ctorArgs.length >= rule.numFields
+              yield atLevelsOf(head, rec, rule.rhs)
+                .applyTo(beforeMajor.take(rec.numShared))
+                .applyTo(ctorArgs.takeRight(rule.numFields))
+                .applyTo(after)
+          case _ => Right(None)
       case _ => Right(None)
+    end match
   end reduceRecursor
 
   /** The major premise identifies the inductive type even for an auxiliary recursor. */
@@ -170,22 +177,33 @@ private[kernel] object Reduce:
             case Const(name, _) => Some(name)
             case _              => None
       case _ => None
-    go(rec.sig.tpe, rec.numParams + rec.numMotives + rec.numMinors + rec.numIndices)
+    go(rec.sig.tpe, rec.majorIndex)
 
-  private def asConstructor(rec: Constant.Recursor, major: Checked)(using Checker): Check[Checked] =
-    val induct = majorInductive(rec)
-    val byK = induct match
-      case Some(name) if rec.k => constructorByK(name, rec.numParams, major)
-      case _                   => Right(None)
-    byK
-      .flatMap(term => whnf(term.getOrElse(major)))
-      .flatMap: reduced =>
-        reduced match
-          case Lit(_) => Literals.toConstructor(reduced)
-          case _      =>
-            induct match
-              case Some(name) => constructorByEta(name, reduced).map(_.getOrElse(reduced))
-              case None       => Right(reduced)
+  private def asConstructor(
+      ind: Constant.Inductive,
+      rec: Constant.Recursor,
+      major: Checked
+  )(using Checker): Check[Checked] =
+    val byK =
+      if rec.k then constructorByK(ind.name, rec.numParams, major)
+      else Right(None)
+    byK.flatMap: candidate =>
+      val term = candidate.getOrElse(major)
+      stated.rules match
+        case Rules.Lean438 =>
+          // Proofs need not normalize. Eta exposes the constructor without evaluating a proof.
+          for
+            proof <- typeOf(term).flatMap(isProposition)
+            reduced <- if proof then Right(term) else whnf(term)
+            built <- reduced match
+              case Lit(Literal.Nat(n)) => Literals.natConstructor(n)
+              case _                   => constructorByEta(ind.name, reduced)
+          yield built
+        case Rules.Lean436 =>
+          whnf(term).flatMap:
+            case lit @ Lit(_) => Literals.legacyConstructor(lit)
+            case reduced      => constructorByEta(ind.name, reduced)
+  end asConstructor
 
   /** The `k` flag identifies a proposition with one fieldless constructor. If the constructor
     * proves the same proposition as `major`, proof irrelevance permits substitution. For example,
@@ -205,29 +223,33 @@ private[kernel] object Reduce:
             typeOf(candidate).flatMap(isDefEq(tpe, _)).map(equal => Option.when(equal)(candidate))
           case _ => Right(None)
 
-  /** Structure eta lets a recursor see `e` as the constructor applied to its projections. Restrict
-    * this expansion to structures outside `Prop` to avoid extracting data from proofs.
+  /** Structure eta sees `e` as the constructor applied to its projections. Lean 4.38 permits this
+    * for proofs too, since an eta type must be predicative.
     */
-  private def constructorByEta(induct: Name, e: Checked)(using Checker): Check[Option[Checked]] =
-    if constructorApp(e).isDefined then Right(None)
+  private def constructorByEta(induct: Name, e: Checked)(using Checker): Check[Checked] =
+    if constructorApp(e).isDefined then Right(e)
     else
       structureCtor(induct) match
-        case None       => Right(None)
+        case None       => Right(e)
         case Some(ctor) =>
           typeOf(e)
-            .flatMap(whnf)
+            .flatMap(whnf(_))
             .flatMap:
               case tpe @ Checked.Apps(Const(`induct`, levels), args) =>
-                isProposition(tpe).map: inProp =>
-                  Option.unless(inProp):
+                val allowed = stated.rules match
+                  case Rules.Lean438 => Right(true)
+                  case Rules.Lean436 => isProposition(tpe).map(!_)
+                allowed.map: expand =>
+                  if !expand then e
+                  else
                     val fields = (0 until ctor.numFields).map(Checked.projection(induct, _, e))
                     val ctorAtLevels = Checked.declared(Const(ctor.name, levels))
                     Checked.applied(ctorAtLevels, args.take(ctor.numParams) ++ fields)
-              case _ => Right(None)
+              case _ => Right(e)
 
-  /** Structure eta requires one constructor, no indices and no recursion. */
   def structureCtor(name: Name)(using Checker): Option[Constant.Constructor] =
     find[Constant.Inductive](name)
-      .filter(ind => ind.numIndices == 0 && !ind.isRec && ind.ctors.sizeIs == 1)
-      .flatMap(ind => find[Constant.Constructor](ind.ctors.head))
+      .filter(_.hasEta)
+      .flatMap(_.ctors.headOption)
+      .flatMap(find[Constant.Constructor](_))
 end Reduce

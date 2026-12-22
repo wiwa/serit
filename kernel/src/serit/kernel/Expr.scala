@@ -1,6 +1,9 @@
 package serit.kernel
 
+import java.util.HexFormat
+
 import scala.annotation.tailrec
+import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 import scala.util.hashing.MurmurHash3
 
@@ -8,6 +11,7 @@ enum Literal derives CanEqual:
   /** The public factory [[Literal.nat]] rejects negative values. */
   case Nat private[kernel] (value: BigInt)
   case Str(value: String)
+  case Bytes(value: ArraySeq[Byte])
 
 object Literal:
   def nat(n: BigInt): Option[Literal] = Option.when(n >= 0)(Nat(n))
@@ -239,8 +243,10 @@ enum Expr(private[kernel] val info: Info) derives CanEqual:
         case Pi(name, domain, body)    => s"(($name : ${sub(domain)}) -> ${sub(body)})"
         case Let(name, _, value, body) => s"(let $name := ${sub(value)}; ${sub(body)})"
         case Lit(Literal.Nat(n))       => n.toString
+        case Lit(Literal.Bytes(data))  => s"ByteArray(0x${HexFormat.of().formatHex(data.toArray)})"
         case Lit(Literal.Str(s))       => s"\"$s\""
         case Proj(_, index, struct)    => s"${sub(struct)}.$index"
+    end if
   end show
 end Expr
 

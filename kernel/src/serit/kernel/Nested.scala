@@ -105,9 +105,20 @@ private[kernel] object Nested:
               constant(ctor).flatMap(specialised).map(copy -> _)
             tpe <- specialised(copied)
           yield
-            types += InductiveType(name, tpe, ctorTypes)
+            // The auxiliary family joins the new block, whose constructors can make it recursive.
+            // Elimination.check requires flags on every auxiliary family in Lean 4.38.
+            val flags = for
+              block <- decl.types.head.flags
+              original <- copied.info.flags
+            yield block.copy(
+              isK = original.isK,
+              hasProjections = original.hasProjections,
+              hasEta = false
+            )
+            types += InductiveType(name, tpe, ctorTypes, flags)
             aux += Aux(name, other, levels, args, ctors.toMap)
             name
+          end for
 
     /** A nested occurrence mentions a new family in a parameter of an existing inductive type. */
     private def nestedOccurrence(e: Expr)(using
@@ -207,25 +218,39 @@ private[kernel] object Nested:
       if aux.isEmpty then Right(generated)
       else
         val writtenCtors = written.types.flatMap(_.ctors).toMap
-        Check
-          .traverse(generated):
-            case tpe: Constant.Inductive =>
-              Right(Option.unless(aux.exists(_.name == tpe.name))(tpe))
-            case ctor: Constant.Constructor =>
-              Right(
-                writtenCtors.get(ctor.name).map(tpe => ctor.copy(sig = ctor.sig.copy(tpe = tpe)))
-              )
-            case rec: Constant.Recursor =>
-              for
-                rules <- Check.traverse(rec.rules): rule =>
-                  val ctor = auxCtors.get(rule.ctor) match
-                    case Some((_, copied)) => copied
-                    case None              => rule.ctor
-                  back(rule.rhs).map(RecursorRule(ctor, rule.numFields, _))
-                tpe <- back(rec.sig.tpe)
-              yield Some(rec.copy(sig = rec.sig.copy(tpe = tpe), rules = rules))
-            case other => Right(Some(other))
-          .map(_.flatten)
+        // The translation dropped the arguments of each nested application. They must type
+        // check before the block's constructors and recursors become available.
+        val types = generated.collect:
+          case tpe: Constant.Inductive if !aux.exists(_.name == tpe.name) => tpe
+        val checked = extending(types):
+          Check.each(aux): a =>
+            val nested = Const(a.ind, a.levels).applyTo(a.args)
+            Infer.check(Expr.lams(params, nested)).map(_ => ())
+        checked.flatMap(_ => restored(generated, writtenCtors))
+
+    private def restored(
+        generated: List[Constant],
+        writtenCtors: Map[Name, Expr]
+    )(using Checker): Check[List[Constant]] =
+      Check
+        .traverse(generated):
+          case tpe: Constant.Inductive =>
+            Right(Option.unless(aux.exists(_.name == tpe.name))(tpe))
+          case ctor: Constant.Constructor =>
+            Right(
+              writtenCtors.get(ctor.name).map(tpe => ctor.copy(sig = ctor.sig.copy(tpe = tpe)))
+            )
+          case rec: Constant.Recursor =>
+            for
+              rules <- Check.traverse(rec.rules): rule =>
+                val ctor = auxCtors.get(rule.ctor) match
+                  case Some((_, copied)) => copied
+                  case None              => rule.ctor
+                back(rule.rhs).map(RecursorRule(ctor, rule.numFields, _))
+              tpe <- back(rec.sig.tpe)
+            yield Some(rec.copy(sig = rec.sig.copy(tpe = tpe), rules = rules))
+          case other => Right(Some(other))
+        .map(_.flatten)
 
     /** Both recursor types and rule bodies start with one binder for each parameter. */
     private def back(e: Expr)(using Checker): Check[Expr] =

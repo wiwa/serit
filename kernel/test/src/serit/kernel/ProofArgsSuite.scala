@@ -5,7 +5,10 @@ import scala.collection.immutable.BitSet
 import Expr.{const as _, *}
 import Fixture.*
 
-class ProofArgsSuite extends munit.FunSuite:
+class ProofArgsSuite extends ProofArgsChecks(Fixture.current)
+class LegacyProofArgsSuite extends ProofArgsChecks(Fixture.env)
+
+abstract class ProofArgsChecks(baseEnv: Env) extends munit.FunSuite:
   private val prop = const("P")
   private val (g, d, dep) = (const("g"), const("d"), const("dep"))
   private def poly(level: Level) = Expr.const(Name("poly"), level)
@@ -29,7 +32,7 @@ class ProofArgsSuite extends munit.FunSuite:
         Signature(Name("poly"), List(Name("u")), Expr.pis(Vector(alpha, local("y", alpha)), capA))
       )
     ).map(constant => Right(Decl.Plain(constant)))
-    Fixture.env.add(declarations.iterator, threads = 1) match
+    baseEnv.add(declarations.iterator, threads = 1) match
       case Right(added) => added
       case Left(error)  => fail(s"the constants are not valid: $error")
   end env
@@ -39,10 +42,12 @@ class ProofArgsSuite extends munit.FunSuite:
   private def places(name: String*): Check[BitSet] =
     run(constant(Name(name*)).flatMap(Infer.proofPlaces))
 
-  private def equal(t: Expr, s: Expr): Boolean =
+  private def equal(t: Expr, s: Expr)(using munit.Location): Boolean =
     val (one, other) = (run(Fixture.equal(t, s)), run(Fixture.equal(s, t)))
     assertEquals(one, other, s"the answer for $t and $s depends on their order")
-    one == Right(true)
+    one match
+      case Right(result) => result
+      case Left(error)   => fail(s"could not compare $t and $s: $error")
 
   test("a constant takes a proof where its type has a binder that is a proposition"):
     assertEquals(places("g"), Right(BitSet(1)))
@@ -71,4 +76,4 @@ class ProofArgsSuite extends munit.FunSuite:
   test("where a constant does not always take a proof, the arguments are compared"):
     assert(equal(poly(Level(0)).applyTo(List(prop, h1)), poly(Level(0)).applyTo(List(prop, h2))))
     assert(!equal(poly(Level(1)).applyTo(List(capA, a)), poly(Level(1)).applyTo(List(capA, b))))
-end ProofArgsSuite
+end ProofArgsChecks

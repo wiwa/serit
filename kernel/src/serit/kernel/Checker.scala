@@ -67,16 +67,19 @@ private[kernel] final class Checker private (
     val stated: Stated,
     val levelParams: Set[Name],
     val eager: Boolean,
-    val memo: Checker.Memo
+    val memo: Checker.Memo,
+    ids: Checker.Ids
 ):
-  /** Extensions share the memo with the smaller context. Extending preserves facts about terms
-    * already well formed there. Once the extension has run, the smaller context must avoid checking
-    * terms that mention the added constants.
+  /** An extension can see the caller's variables, so their IDs must stay distinct. Cached results
+    * can mention temporary constants and must go out of scope with them.
     */
   def extended(added: Iterable[Constant]): Check[Checker] =
-    stated.declare(added).map(larger => Checker(larger, levelParams, eager, memo))
+    stated.declare(added).map(larger => Checker(larger, levelParams, eager, Checker.Memo(), ids))
 
-  def eagerly: Checker = Checker(stated, levelParams, eager = true, memo)
+  def eagerly: Checker = Checker(stated, levelParams, eager = true, memo, ids)
+
+  def nextFVarId(): Long = ids.next()
+end Checker
 
 private[kernel] object Checker:
   /** Keep caches local to one check. Sharing equalities between workers can make stack exhaustion
@@ -86,20 +89,21 @@ private[kernel] object Checker:
     val types = Infer.Known()
     val reducts = Reduce.Known()
     val equalities = DefEq.Known()
+    val eta = Eta.Known()
 
-    val prelude = Literals.Known()
+    val prelude = Prelude.Known()
 
-    private var lastFVarId = 0L
-
-    def nextFVarId(): Long =
-      lastFVarId += 1
-      lastFVarId
+  private final class Ids:
+    private var last = 0L
+    def next(): Long =
+      last += 1
+      last
 
   /** Runs a check with a fresh memo. Stack exhaustion becomes [[KernelError.TooDeep]]. The depth at
     * which it occurs can vary as the JVM compiles the recursive rules.
     */
   def run[A](stated: Stated, levelParams: List[Name])(body: Checker ?=> Check[A]): Check[A] =
-    try body(using Checker(stated, levelParams.toSet, eager = false, memo = Memo()))
+    try body(using Checker(stated, levelParams.toSet, eager = false, Memo(), Ids()))
     catch case _: StackOverflowError => Left(KernelError.TooDeep)
 end Checker
 
@@ -144,9 +148,9 @@ private[kernel] def telescope(
 /** For building terms before their types are known. Bind the variable with `Expr.pis` or
   * `Expr.lams` and check the whole term before using it.
   */
-private[kernel] def placeholder(name: Name, tpe: Expr)(using Checker): Expr.FVar =
+private[kernel] def placeholder(name: Name, tpe: Expr)(using checker: Checker): Expr.FVar =
   // The enum factory widens the return type to Expr. Callers need Expr.FVar.
-  new Expr.FVar(memo.nextFVarId(), name, tpe)
+  new Expr.FVar(checker.nextFVarId(), name, tpe)
 
 private[kernel] def constant(name: Name)(using Checker): Check[Constant] =
   stated.get(name).toRight(KernelError.UnknownConstant(name))

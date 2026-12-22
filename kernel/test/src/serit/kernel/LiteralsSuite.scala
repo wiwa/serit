@@ -2,15 +2,18 @@ package serit.kernel
 
 import Expr.*
 
-class LiteralsSuite extends munit.FunSuite:
-  import LiteralPrelude.*
+class LiteralsSuite extends ArithmeticChecks(Rules.Lean438)
+class LegacyLiteralsSuite extends ArithmeticChecks(Rules.Lean436)
+
+abstract class ArithmeticChecks(rules: Rules) extends munit.FunSuite:
+  private val numbersAndOperations = LiteralPrelude.operations(rules)
 
   private def lit(n: BigInt): Expr = Lit(Literal.Nat(n))
   private def bool(b: Boolean): Expr = Expr.const(Name("Bool", b.toString))
   private def nat(operation: String): Expr = Expr.const(Name("Nat", operation))
 
   private def reduced(e: Expr): Check[Option[Expr]] =
-    Checker.run(asInLean, Nil)(Fixture.checked(e).flatMap(Literals.reduceNat))
+    Checker.run(numbersAndOperations, Nil)(Fixture.checked(e).flatMap(Literals.reduce))
 
   private def computed(operation: String, a: BigInt, b: BigInt): Check[Option[Expr]] =
     reduced(nat(operation).applyTo(List(lit(a), lit(b))))
@@ -103,9 +106,17 @@ class LiteralsSuite extends munit.FunSuite:
 
   test("a number shows its outermost constructor on request"):
     def written(n: BigInt): Check[Expr] =
-      Checker.run(asInLean, Nil)(Literals.natConstructor(n))
+      Checker.run(numbersAndOperations, Nil)(Literals.natConstructor(n))
     assertEquals(written(0), Right(nat("zero")))
     assertEquals(written(5), Right(App(nat("succ"), lit(4))))
+
+end ArithmeticChecks
+
+class LiteralPreludeSuite extends munit.FunSuite:
+  import LiteralPrelude.*
+
+  private def lit(n: BigInt): Expr = Lit(Literal.Nat(n))
+  private def nat(operation: String): Expr = Expr.const(Name("Nat", operation))
 
   test("a string is the list of its characters, one for each code point"):
     def written(s: String): Check[Expr] =
@@ -130,13 +141,16 @@ class LiteralsSuite extends munit.FunSuite:
       Right(App(nat("succ"), lit(0)))
     )
     assertEquals(
-      Checker.run[Expr](Stated.empty, Nil)(Literals.natConstructor(1)),
+      Checker.run[Expr](Fixture.empty.stated, Nil)(Literals.natConstructor(1)),
       missing("Nat")
     )
 
   test("a number literal has a type only where Nat is the type of numbers"):
     assertEquals(Checker.run(asInLean, Nil)(Fixture.checkedType(lit(3))), Right(natType))
-    assertEquals(Checker.run(Stated.empty, Nil)(Fixture.checkedType(lit(3))), missing("Nat"))
+    assertEquals(
+      Checker.run(Fixture.empty.stated, Nil)(Fixture.checkedType(lit(3))),
+      missing("Nat")
+    )
     assertEquals(Checker.run(succDefined, Nil)(Fixture.checkedType(lit(3))), foreign("Nat"))
 
   // If String has no constructors, accepting a literal would inhabit an empty type.
@@ -147,7 +161,7 @@ class LiteralsSuite extends munit.FunSuite:
     def empty(name: String, sort: Expr) =
       InductiveDecl(Nil, 0, List(InductiveType(Name(name), sort, Nil)))
     val noStrings = List(empty("String", Sort(Level(1))), empty("False", Prop))
-      .foldLeft(Env.empty)(Fixture.inductive)
+      .foldLeft(Fixture.empty)(Fixture.inductive)
     assertEquals(Checker.run(noStrings.stated, Nil)(Fixture.checkedType(text)), missing("Nat"))
     val absurd = Expr.const(Name("False"))
     val proof = Expr
@@ -161,7 +175,7 @@ class LiteralsSuite extends munit.FunSuite:
     val succOfFour = App(nat("succ"), lit(4))
     assertEquals(Checker.run(succDefined, Nil)(Fixture.equal(succOfFour, lit(5))), foreign("Nat"))
     assertEquals(
-      Checker.run(succDefined, Nil)(Fixture.checked(succOfFour).flatMap(Literals.reduceNat)),
+      Checker.run(succDefined, Nil)(Fixture.checked(succOfFour).flatMap(Literals.reduce)),
       foreign("Nat")
     )
     assertEquals(Checker.run(asInLean, Nil)(Fixture.equal(succOfFour, lit(5))), Right(true))
@@ -169,7 +183,7 @@ class LiteralsSuite extends munit.FunSuite:
   // Here Nat.succ : T → T is an arbitrary function. Its name alone cannot justify injectivity.
   test("a rule that goes by a name declines where the constant is missing"):
     val t = Expr.const(Name("T"))
-    val names = List("a", "b").foldLeft(withAxiom(Stated.empty, Sort(Level(1)), "T")):
+    val names = List("a", "b").foldLeft(withAxiom(Fixture.empty.stated, Sort(Level(1)), "T")):
       (env, name) => withAxiom(env, t, name)
     val noNat = withAxiom(names, function(t)(t), "Nat", "succ")
     val (a, b) = (App(nat("succ"), Expr.const(Name("a"))), App(nat("succ"), Expr.const(Name("b"))))
@@ -177,21 +191,22 @@ class LiteralsSuite extends munit.FunSuite:
 
   test("an operation on numbers is computed only where the constant has the operation's type"):
     val sum = nat("add").applyTo(List(lit(2), lit(3)))
-    val addGivesBool = withAxiom(natAndBool, function(natType, natType)(boolType), "Nat", "add")
+    val addGivesBool =
+      withAxiom(natAndBool(Rules.Lean436), function(natType, natType)(boolType), "Nat", "add")
     assertEquals(
-      Checker.run(addGivesBool, Nil)(Fixture.checked(sum).flatMap(Literals.reduceNat)),
+      Checker.run(addGivesBool, Nil)(Fixture.checked(sum).flatMap(Literals.reduce)),
       foreign("Nat", "add")
     )
     // Computing a comparison also needs the Bool constructors.
     val test = nat("beq").applyTo(List(lit(2), lit(3)))
     val noBool = withAxiom(
-      Fixture.inductive(Env.empty, Fixture.natDecl).stated,
+      Fixture.inductive(Fixture.empty, Fixture.natDecl).stated,
       function(natType, natType)(boolType),
       "Nat",
       "beq"
     )
     assertEquals(
-      Checker.run(noBool, Nil)(Fixture.checked(test).flatMap(Literals.reduceNat)),
+      Checker.run(noBool, Nil)(Fixture.checked(test).flatMap(Literals.reduce)),
       foreign("Bool")
     )
 
@@ -205,7 +220,7 @@ class LiteralsSuite extends munit.FunSuite:
       foreign("Char", "ofNat")
     )
     assertEquals(Checker.run(charsFromProofs, Nil)(Fixture.checkedType(built)), Right(stringType))
-end LiteralsSuite
+end LiteralPreludeSuite
 
 private object LiteralPrelude:
   val (natType, boolType, charType, stringType) =
@@ -240,8 +255,12 @@ private object LiteralPrelude:
     InductiveDecl(Nil, 0, List(InductiveType(Name("Bool"), Sort(Level(1)), ctors)))
 
   /** `Nat` and `Bool` as Lean declares them, without the operations on numbers. */
-  val natAndBool: Stated =
-    List(Fixture.natDecl, boolDecl).foldLeft(Env.empty)(Fixture.inductive).stated
+  def natAndBool(rules: Rules): Stated =
+    val types = List(Fixture.natDecl, boolDecl)
+    val declarations = rules match
+      case Rules.Lean438 => types.map(Fixture.withFlags(_, InductiveFlags(hasLargeElim = true)))
+      case Rules.Lean436 => types
+    declarations.foldLeft(Env.empty(rules))(Fixture.inductive).stated
 
   private val arithmetic = List(
     "add",
@@ -261,10 +280,10 @@ private object LiteralPrelude:
   )
 
   /** Declaring operations as axioms isolates literal reduction from unfolding. */
-  private val operations: Stated =
+  def operations(rules: Rules): Stated =
     val onNumbers = arithmetic.map(axiom(function(natType, natType)(natType), Nil, "Nat", _))
     val onTruth = List("beq", "ble").map(axiom(function(natType, natType)(boolType), Nil, "Nat", _))
-    declared(natAndBool, onNumbers ++ onTruth)
+    declared(natAndBool(rules), onNumbers ++ onTruth)
 
   /** Vary the domain of `Char.ofNat` while keeping the other string signatures fixed. */
   def prelude(charOfNatTakes: Expr): Stated =
@@ -288,7 +307,7 @@ private object LiteralPrelude:
       axiom(Sort(Level(1)), Nil, "String"),
       axiom(function(chars)(stringType), Nil, "String", "ofList")
     )
-    declared(operations, constants)
+    declared(operations(Rules.Lean436), constants)
   end prelude
 
   val asInLean: Stated = prelude(charOfNatTakes = natType)
@@ -303,5 +322,5 @@ private object LiteralPrelude:
       Lam(Name("n"), natType, Expr.const(Name("Nat", "zero"))),
       Hints.Regular(1)
     )
-    declared(Fixture.inductive(Env.empty, nat).stated, List(succ))
+    declared(Fixture.inductive(Fixture.empty, nat).stated, List(succ))
 end LiteralPrelude

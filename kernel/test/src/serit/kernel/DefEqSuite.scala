@@ -3,14 +3,61 @@ package serit.kernel
 import Expr.{const as _, *}
 import Fixture.*
 
-class DefEqSuite extends munit.FunSuite:
+class DefEqSuite extends DefEqChecks(Fixture.current)
+class LegacyDefEqSuite extends DefEqChecks(Fixture.env)
+
+abstract class DefEqChecks(baseEnv: Env) extends Fixture.Checks(baseEnv):
   /** Whether `t` and `s` are found equal, asked in both orders. */
-  private def equal(t: Expr, s: Expr): Boolean =
+  private def equal(t: Expr, s: Expr)(using munit.Location): Boolean =
     val (one, other) = (run(Fixture.equal(t, s)), run(Fixture.equal(s, t)))
     assertEquals(one, other, s"the answer for $t and $s depends on their order")
-    one == Right(true)
+    one match
+      case Right(result) => result
+      case Left(error)   => fail(s"could not compare $t and $s: $error")
 
   private val x = local("x", capA)
+
+  private val huge = const("Nat", "pow").applyTo(List(lit(2), Lit(Literal.Nat(BigInt(1) << 40))))
+  private val numbers =
+    val pow = Signature(Name("Nat", "pow"), Nil, arrow(nat, arrow(nat, nat)))
+    added(base, Decl.Plain(Constant.Axiom(pow)))
+
+  private def unary(name: String, body: Expr, height: Long): Decl =
+    val sig = Signature(Name(name), Nil, arrow(nat, nat))
+    Decl.Plain(Constant.Definition(sig, Lam(Name("n"), nat, body), Hints.Regular(height)))
+
+  private def repeat(result: Expr, base: Expr, level: Level): Expr =
+    val motive = Lam(Name("n"), nat, result)
+    val step = Lam(Name("n"), nat, Lam(Name("x"), result, BVar(0)))
+    Expr.const(Name("Nat", "rec"), level).applyTo(List(motive, base, step, huge))
+
+  test("proof irrelevance can decide equality without evaluating a proof"):
+    val proof = repeat(const("P"), h1, Level.Zero)
+    assertEquals(
+      Checker.run(numbers.stated, Nil)(reduced(proof)),
+      Left(KernelError.TooLarge("Nat.pow"))
+    )
+    assertEquals(Checker.run(numbers.stated, Nil)(Fixture.equal(proof, h2)), Right(true))
+
+  test("an argument passed along a chain of calls can disappear before comparison"):
+    val drop = unary("drop", zero, height = 1)
+    val forward = unary("forward", App(const("drop"), App(succ, BVar(0))), height = 2)
+    val env = added(added(numbers, drop), forward)
+    def call(n: Expr) = App(const("forward"), n)
+    assertEquals(Checker.run(env.stated, Nil)(Fixture.equal(call(huge), call(zero))), Right(true))
+
+  test("a function ignoring an argument can itself be expensive to evaluate"):
+    val w = Level.Param(Name("w"))
+    val base = Let(Name("α"), Sort(Level.Succ(w)), Sort(w), zero)
+    val sig = Signature(Name("costly"), List(Name("w")), arrow(nat, nat))
+    val body = Lam(Name("n"), nat, repeat(nat, base, Level(1)))
+    val env = added(numbers, Decl.Plain(Constant.Definition(sig, body, Hints.Regular(1))))
+    def call(level: Level, n: Expr) = App(Expr.const(sig.name, level), n)
+    val lhs = call(Level.Max(u, v), lit(0))
+    for level <- List(Level.Max(u, v), Level.Max(v, u)) do
+      val result = Checker.run(env.stated, List(Name("u"), Name("v"))):
+        Fixture.equal(lhs, call(level, zero))
+      assertEquals(result, Right(true))
 
   test("terms equal up to reduction are equal"):
     assert(equal(App(idA, a), a))
@@ -77,5 +124,5 @@ class DefEqSuite extends munit.FunSuite:
   test("a constant at different universe levels is not one constant"):
     val id = Name("id")
     assert(equal(Expr.const(id, Level.Max(u, v)), Expr.const(id, Level.Max(v, u))))
-    assert(!equal(Expr.const(id, u).applyTo(List(Sort(Level(1)))), Expr.const(id, v)))
-end DefEqSuite
+    assert(!equal(Expr.const(id, u), Expr.const(id, v)))
+end DefEqChecks

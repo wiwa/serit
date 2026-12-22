@@ -6,9 +6,7 @@ import scala.collection.mutable
 
 import Expr.*
 
-/** [[check]] validates an arbitrary term and infers its type. [[typeOf]] can skip validation
-  * because it requires a [[Checked]] term.
-  */
+/** [[check]] validates a term and infers its type. [[typeOf]] may assume a [[Checked]] term. */
 private[kernel] object Infer:
   import DefEq.isDefEq
   import Reduce.whnf
@@ -22,7 +20,9 @@ private[kernel] object Infer:
 
     private[Infer] val proofPlaces = mutable.HashMap.empty[Name, BitSet]
 
-  /** `e` and its type, after checking that `e` is well typed. */
+  /** Every free variable in `e` must already be a valid hypothesis of this check. Bind any
+    * [[placeholder]] variables before submitting the term.
+    */
   def check(e: Expr)(using Checker): Check[(term: Checked, tpe: Checked)] =
     infer(e, checking = true).map(tpe => (Checked.checked(e), tpe))
 
@@ -76,11 +76,12 @@ private[kernel] object Infer:
       case Sort(level)    =>
         val declared = if checking then requireDeclared(level) else Check.ok
         declared.map(_ => Checked.sort(Level.Succ(level)))
-      case Lit(Literal.Nat(n)) => Literals.requireSize(n).flatMap(_ => Literals.natType)
-      case Lit(Literal.Str(_)) => Literals.stringType
-      case Const(name, levels) => cached(inferConst(name, levels, checking))
-      case App(_, _)           => cached(inferApp(e.head, e.args, checking))
-      case Lam(_, _, _)        =>
+      case Lit(Literal.Nat(n))   => Literals.requireSize(n).flatMap(_ => Literals.natType)
+      case Lit(Literal.Str(s))   => Literals.stringType(s)
+      case Lit(Literal.Bytes(_)) => Literals.byteArrayType
+      case Const(name, levels)   => cached(inferConst(name, levels, checking))
+      case App(_, _)             => cached(inferApp(e.head, e.args, checking))
+      case Lam(_, _, _)          =>
         cached:
           openLams(e, checking).flatMap: (fvars, body) =>
             infer(body, checking).map(tpe => Checked.checked(Expr.pis(fvars, tpe)))
@@ -129,6 +130,9 @@ private[kernel] object Infer:
         fits.flatMap: equal =>
           Check.require(equal, KernelError.TypeMismatch(arg, expected, actual))
 
+    /** `tpe.instantiate(pending)` is the type of the application prefix consumed so far. Each
+      * pending argument fits its binder by `checkArg` or because the input was checked.
+      */
     @tailrec def go(tpe: Expr, pending: Vector[Expr], args: List[Expr]): Check[Checked] =
       (tpe, args) match
         case (_, Nil)                           => Right(Checked.checked(tpe.instantiate(pending)))
@@ -167,8 +171,7 @@ private[kernel] object Infer:
     go(e, Vector.empty)
 
   /** Projection from a proof must yield a proof. The same restriction applies to earlier fields
-    * used in the projected field's type, since a dependency can expose data. Unlike structure eta,
-    * this rule permits indices and recursive fields.
+    * used in the projected field's type, since a dependency can expose data.
     */
   private def inferProj(
       e: Expr,
@@ -180,8 +183,10 @@ private[kernel] object Infer:
     def invalid(reason: String) = Left(KernelError.InvalidProjection(e, reason))
     def constructor(structType: Checked): Check[Checked] =
       (structType, find[Constant.Inductive](typeName)) match
+        // The check justifying hasProjections may still be running. Check the count before .head.
         case (Checked.Apps(Const(`typeName`, levels), args), Some(ind))
-            if ind.ctors.sizeIs == 1 && args.length == ind.numParams + ind.numIndices =>
+            if ind.hasProjections && ind.ctors.sizeIs == 1 &&
+              args.length == ind.numParams + ind.numIndices =>
           // Constructor parameters precede fields. The indices belong to the result type.
           Right(
             Checked.applied(

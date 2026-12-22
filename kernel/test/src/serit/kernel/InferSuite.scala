@@ -3,7 +3,10 @@ package serit.kernel
 import Expr.{const as _, *}
 import Fixture.*
 
-class InferSuite extends munit.FunSuite:
+class InferSuite extends InferChecks(Fixture.current)
+class LegacyInferSuite extends InferChecks(Fixture.env)
+
+abstract class InferChecks(baseEnv: Env) extends Fixture.Checks(baseEnv):
   /** Compare the inferred type with `expected` by definitional equality. */
   private def hasType(e: Expr, expected: Expr): Boolean =
     val result = run:
@@ -17,7 +20,7 @@ class InferSuite extends munit.FunSuite:
   private def error(e: Expr): Option[KernelError] = run(Fixture.checkedType(e)).left.toOption
 
   private def added(declarations: Decl*): Option[KernelError] =
-    env.add(declarations.iterator.map(Right(_)), threads = 1).left.toOption
+    base.add(declarations.iterator.map(Right(_)), threads = 1).left.toOption
 
   private def axiom(name: String, tpe: Expr): Decl =
     Decl.Plain(Constant.Axiom(Signature(Name(name), Nil, tpe)))
@@ -41,6 +44,24 @@ class InferSuite extends munit.FunSuite:
     assertEquals(error(const("missing")), Some(KernelError.UnknownConstant(Name("missing"))))
     assertEquals(error(const("id")), Some(KernelError.WrongLevelCount(Name("id"), 1, 0)))
 
+  test("a cached type cannot outlive a temporary declaration"):
+    val name = Name("temporary")
+    val ax = Constant.Axiom(Signature(name, Nil, Prop))
+    val term = Expr.const(name)
+    val result = run:
+      assertEquals(extending(List(ax))(checkedType(term)), Right(Prop))
+      checkedType(term)
+    assertEquals(result, Left(KernelError.UnknownConstant(name)))
+
+  test("variables stay distinct across a temporary extension"):
+    val result = run:
+      val t = Checked.sort(Level.Zero)
+      val before = fresh(Name("x"), t)
+      extending(Nil)(Right(fresh(Name("x"), t))).map: inside =>
+        val after = fresh(Name("x"), t)
+        Set(before, inside, after).size
+    assertEquals(result, Right(3))
+
   test("an application has the type of the function's result"):
     assert(hasType(App(f, a), capA))
     assert(hasType(App(idA, App(f, a)), capA))
@@ -49,6 +70,13 @@ class InferSuite extends munit.FunSuite:
   test("an argument must have the type the function takes"):
     assert(error(App(f, zero)).exists(_.isInstanceOf[KernelError.TypeMismatch]))
     assert(error(App(a, b)).exists(_.isInstanceOf[KernelError.NotAFunction]))
+
+  test("a pending argument can expose the next binder"):
+    // After id (A → A) f, substituting A → A for the result variable exposes the final binder.
+    val id = Expr.const(Name("id"), Level(1))
+    val applied = id.applyTo(List(arrow(capA, capA), f))
+    assertEquals(run(checkedType(App(applied, a))), Right(capA))
+    assertEquals(error(App(applied, zero)), Some(KernelError.TypeMismatch(zero, capA, nat)))
 
   test("a function has a dependent function type"):
     val x = local("x", capA)
@@ -116,4 +144,4 @@ class InferSuite extends munit.FunSuite:
     assert(invalid(Proj(Name("Prod"), 2, pair)))
     assert(invalid(Proj(Name("Nat"), 0, zero)))
     assert(invalid(Proj(Name("Prod"), 0, a)))
-end InferSuite
+end InferChecks

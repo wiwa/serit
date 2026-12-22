@@ -64,7 +64,7 @@ class InductiveSuite extends munit.FunSuite:
     val onSucc = local("succ", Expr.pis(Vector(n, ih), App(motive, App(succ, n))))
     val t = local("t", nat)
     val shared = Vector(motive, onZero, onSucc)
-    val rec = recursor(Stated.empty, natDecl, Name("Nat", "rec"))
+    val rec = recursor(Fixture.empty.stated, natDecl, Name("Nat", "rec"))
 
     assertEquals(rec.sig.levelParams, List(Name("u")))
     assertEquals(rec.sig.tpe, Expr.pis(shared :+ t, App(motive, t)))
@@ -84,27 +84,33 @@ class InductiveSuite extends munit.FunSuite:
     )
 
   test("the constants of a declaration are its types, constructors and recursors, in that order"):
-    val names = generated(Stated.empty, natDecl).map(_.map(_.name.toString))
+    val names = generated(Fixture.empty.stated, natDecl).map(_.map(_.name.toString))
     assertEquals(names, Right(List("Nat", "Nat.zero", "Nat.succ", "Nat.rec")))
 
-  test("a type that occurs in its own fields is recursive, and reflexive if under a function"):
+  test("Lean 4.36 marks recursion under a function as reflexive"):
     def flags(env: Stated, decl: InductiveDecl) = generated(env, decl).map: constants =>
-      constants.collect { case ind: Constant.Inductive => (ind.isRec, ind.isReflexive) }
+      constants.collect { case ind: Constant.Inductive => (ind.isRec, ind.info) }
     val w = Expr.const(Name("W"))
     val reflexive = InductiveDecl(Nil, 0, List(family("W", tpe)("sup" -> arrow(arrow(nat, w), w))))
-    assertEquals(flags(Stated.empty, natDecl), Right(List((true, false))))
-    assertEquals(flags(Fixture.env.stated, reflexive), Right(List((true, true))))
+    assertEquals(
+      flags(Fixture.empty.stated, natDecl),
+      Right(List((true, InductiveInfo.Legacy(false))))
+    )
+    assertEquals(
+      flags(Fixture.env.stated, reflexive),
+      Right(List((true, InductiveInfo.Legacy(true))))
+    )
 
-  test("a proposition with one constructor without fields computes on any proof"):
-    val rec = recursor(Stated.empty, sameDecl, Name("Same", "rec"))
+  test("Lean 4.36 infers K for a proposition with one fieldless constructor"):
+    val rec = recursor(Fixture.empty.stated, sameDecl, Name("Same", "rec"))
     assert(rec.k)
     assertEquals((rec.numParams, rec.numIndices, rec.numMinors), (2, 1, 1))
 
   test("the universe parameter of the motive avoids the declaration's own"):
-    val rec = recursor(Stated.empty, sameDecl, Name("Same", "rec"))
+    val rec = recursor(Fixture.empty.stated, sameDecl, Name("Same", "rec"))
     assertEquals(rec.sig.levelParams, List(Name("u_1"), Name("u")))
 
-  test("a proposition is taken apart into any type only if that reveals nothing"):
+  test("Lean 4.36 infers large elimination when the proof reveals no data"):
     // Both fields are proofs, so elimination into data cannot distinguish proofs of Both.
     val both = connective("Both")("intro" -> (_ => Vector(local("left", p), local("right", q))))
     // An eliminator into data could distinguish inl from inr.
@@ -116,9 +122,23 @@ class InductiveSuite extends munit.FunSuite:
     val witness = connective("Witness")("intro" -> (_ => Vector(local("n", nat), local("h", p))))
     def motiveParams(env: Stated, decl: InductiveDecl) =
       recursor(env, decl, decl.types.head.name.str("rec")).sig.levelParams
-    assertEquals(motiveParams(Stated.empty, both), List(Name("u")))
-    assertEquals(motiveParams(Stated.empty, either), Nil)
+    assertEquals(motiveParams(Fixture.empty.stated, both), List(Name("u")))
+    assertEquals(motiveParams(Fixture.empty.stated, either), Nil)
     assertEquals(motiveParams(Fixture.env.stated, witness), Nil)
+
+  test("a recursive proof field allows inferred large elimination only in the older rules"):
+    val loop = Expr.const(Name("Loop"))
+    val decl = InductiveDecl(Nil, 0, List(family("Loop", Prop)("step" -> arrow(loop, loop))))
+    val rec = recursor(Fixture.empty.stated, decl, Name("Loop", "rec"))
+    assertEquals(rec.sig.levelParams, List(Name("u")))
+    assertEquals(rec.rules.length, 1)
+    assert(!rec.k)
+    val large = InductiveFlags(hasLargeElim = true)
+    assertInvalid(Fixture.current.stated, Fixture.withFlags(decl, large))
+    val small = Fixture.withFlags(decl, InductiveFlags())
+    val newer = recursor(Fixture.current.stated, small, Name("Loop", "rec"))
+    assertEquals(newer.sig.levelParams, Nil)
+    assertEquals(newer.rules, Nil)
 
   test("types declared together share motives, and each gets a recursor"):
     val (even, odd) = (Expr.const(Name("Even")), Expr.const(Name("Odd")))
@@ -130,7 +150,7 @@ class InductiveSuite extends munit.FunSuite:
         family("Odd", tpe)("next" -> arrow(even, odd))
       )
     )
-    val recs = generated(Stated.empty, decl).map: constants =>
+    val recs = generated(Fixture.empty.stated, decl).map: constants =>
       constants.collect:
         case rec: Constant.Recursor =>
           (rec.name.toString, rec.numMotives, rec.numMinors, rec.rules.length)
@@ -140,14 +160,19 @@ class InductiveSuite extends munit.FunSuite:
     val bad = Expr.const(Name("Bad"))
     val negative =
       InductiveDecl(Nil, 0, List(family("Bad", tpe)("mk" -> arrow(arrow(bad, bad), bad))))
-    assertInvalid(Stated.empty, negative)
+    assertInvalid(Fixture.empty.stated, negative)
 
-  test("a field must fit in the universe of its type, unless that is Prop"):
+  test("only impredicative propositions can have fields above their own universe"):
     val big = Expr.const(Name("Big"))
     val tooLarge = InductiveDecl(Nil, 0, List(family("Big", tpe)("mk" -> arrow(tpe, big))))
     val proposition = InductiveDecl(Nil, 0, List(family("Big", Prop)("mk" -> arrow(tpe, big))))
-    assertInvalid(Stated.empty, tooLarge)
-    assert(generated(Stated.empty, proposition).isRight)
+    assertInvalid(Fixture.empty.stated, tooLarge)
+    assert(generated(Fixture.empty.stated, proposition).isRight)
+
+    val predicative = Fixture.withFlags(proposition, InductiveFlags())
+    val impredicative = Fixture.withFlags(proposition, InductiveFlags(isImpredicative = true))
+    assertInvalid(Fixture.current.stated, predicative)
+    assert(generated(Fixture.current.stated, impredicative).isRight)
 
   test("a constructor must build its own type, at the declaration's parameters"):
     val other = InductiveDecl(Nil, 0, List(family("Other", tpe)("mk" -> nat)))
@@ -160,9 +185,9 @@ class InductiveSuite extends munit.FunSuite:
     assertInvalid(Fixture.env.stated, nonUniform)
 
   test("what a declaration states must be what the kernel generates"):
-    val constants = generated(Stated.empty, natDecl).getOrElse(fail("Nat is not valid"))
+    val constants = generated(Fixture.empty.stated, natDecl).getOrElse(fail("Nat is not valid"))
     def adding(stated: List[Constant]) =
-      Env.empty
+      Fixture.empty
         .add(Iterator(Right(Decl.Inductive(natDecl, stated))), threads = 1)
         .left
         .toOption
@@ -200,23 +225,83 @@ class InductiveSuite extends munit.FunSuite:
     // This definition returns the second argument. Stripping optParam One Nat would lose Nat.
     assertEquals(recursorNamesIt(x), Right(true))
 
-  test("a recursor applied to the wrong constructor is refused before its rule is applied"):
-    // R : One → Nat. The term R Nat.zero must fail before the undeclared right side is inspected.
-    val rule = RecursorRule(Name("Nat", "zero"), numFields = 0, rhs = Expr.const(Name("missing")))
-    val forged = Constant.Recursor(
-      Signature(Name("R"), Nil, arrow(Fixture.one, nat)),
-      all = List(Name("One")),
+  /** Simulate a generator error. Changing just the export would fail the comparison with the
+    * generated constants before the kernel checked the rule.
+    */
+  private def checkRule(
+      env: Env,
+      family: Name,
+      tpe: Expr,
+      numIndices: Int,
+      rule: RecursorRule
+  ): Check[Unit] =
+    val rec = Constant.Recursor(
+      Signature(Name("R"), Nil, tpe),
+      all = List(family),
       numParams = 0,
-      numIndices = 0,
+      numIndices = numIndices,
       numMotives = 0,
       numMinors = 0,
       rules = List(rule),
       k = false
     )
-    val checked = Fixture.env.stated
-      .declare(List(forged))
-      .flatMap(Checker.run(_, Nil)(Inductive.requireSound(forged)))
-    checked match
-      case Left(KernelError.TypeMismatch(_, _, _)) => ()
-      case other => fail(s"expected the left side to be refused for its type, got $other")
+    env.stated.declare(List(rec)).flatMap(Checker.run(_, Nil)(Generated.check(rec)))
+  end checkRule
+
+  /** `R : One → Nat` with a single rule `R One.mk ↦ rhs`. */
+  private def checkOne(
+      rhs: Expr,
+      ctor: Name = Name("One", "mk"),
+      numFields: Int = 0
+  ): Check[Unit] =
+    val rule = RecursorRule(ctor, numFields, rhs)
+    checkRule(Fixture.env, Name("One"), arrow(Fixture.one, nat), numIndices = 0, rule)
+
+  private def invalidRecursor(reason: String): Check[Unit] =
+    Left(KernelError.InvalidInductive(Name("R"), reason))
+
+  test("a well-typed right side must have the type of the left side"):
+    assertEquals(checkOne(zero), Right(()))
+    assertEquals(checkOne(Prop), Left(KernelError.TypeMismatch(Prop, nat, tpe)))
+
+  test("a wrong field count cannot make a rule pass by leaving the recursor stuck"):
+    val result = checkOne(Expr.const(Name("missing")), numFields = 1)
+    assertEquals(result, invalidRecursor("its rule for One.mk has the wrong field count"))
+
+  test("the right side is checked before beta reduction can discard an ill-typed argument"):
+    val rhs = App(Lam(Name("unused"), nat, zero), Prop)
+    assertEquals(checkOne(rhs), Left(KernelError.TypeMismatch(Prop, nat, tpe)))
+
+  test("a free variable in a rule invalidates the recursor"):
+    assertEquals(
+      checkOne(local("x", nat)),
+      invalidRecursor("its rule for One.mk has free variables")
+    )
+
+  test("a recursor applied to the wrong constructor is refused before checking the right side"):
+    val result = checkOne(Expr.const(Name("missing")), ctor = Name("Nat", "zero"))
+    assertEquals(result, Left(KernelError.TypeMismatch(zero, Fixture.one, nat)))
+
+  test("an extra index cannot make the rule check a partial application"):
+    // R One.mk has the type of rhs. The evaluator would reduce R One.mk One.mk to rhs.
+    val sig = arrow(Fixture.one, arrow(Fixture.one, nat))
+    val rhs = Lam(Name("x"), Fixture.one, zero)
+    val rule = RecursorRule(Name("One", "mk"), numFields = 0, rhs)
+    val result = checkRule(Fixture.env, Name("One"), sig, numIndices = 1, rule)
+    assertEquals(result, invalidRecursor("its major premise has the wrong indices"))
+
+  test("the major premise must use the recursor's index variables"):
+    // R : (n : Nat) → Same Nat 0 n → Same Nat 0 n. Fixing the premise's index at 0
+    // would let R 1 refl reduce to a proof of 0 = 0 where 0 = 1 is expected.
+    val env = Fixture.inductive(Fixture.env, sameDecl)
+    val n = local("n", nat)
+    def same(i: Expr) = Expr.const(Name("Same"), Level(1)).applyTo(List(nat, zero, i))
+    val ctor = Name("Same", "refl")
+    val refl = Expr.const(ctor, Level(1)).applyTo(List(nat, zero))
+    def at(i: Expr) =
+      val sig = Expr.pis(Vector(n), arrow(same(i), same(n)))
+      val rule = RecursorRule(ctor, numFields = 0, refl)
+      checkRule(env, Name("Same"), sig, numIndices = 1, rule)
+    assertEquals(at(n), Right(()))
+    assertEquals(at(zero), invalidRecursor("its major premise has the wrong indices"))
 end InductiveSuite

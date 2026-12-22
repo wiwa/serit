@@ -55,8 +55,9 @@ private[kernel] object Quot:
     val q = placeholder(Name("q"), quot)
 
     List(
-      // Quot.{u} : {α : Sort u} → (r : α → α → Prop) → Sort u
-      quotient(name, List(uName), QuotKind.Type)(alpha, r)(Sort(u)),
+      // Quot.{u} : {α : Sort u} → (r : α → α → Prop) → Sort (max 1 u)
+      // Lean 4.36 uses Sort u instead.
+      quotient(name, List(uName), QuotKind.Type)(alpha, r)(Sort(stated.rules.quotientLevel(u))),
       // Quot.mk.{u} : {α : Sort u} → (r : α → α → Prop) → (a : α) → Quot r
       quotient(mk, List(uName), QuotKind.Ctor)(alpha, r, a)(quot),
       // Quot.lift.{u, v} : {α : Sort u} → {r : α → α → Prop} → {β : Sort v} → (f : α → β) →
@@ -76,8 +77,9 @@ private[kernel] object Quot:
   private def requireEq()(using Checker): Check[Unit] =
     def invalid(reason: String) = Left(KernelError.InvalidDeclaration(name, reason))
     def alphaAt(level: Name) = placeholder(Name("α"), Sort(Level.Param(level)))
-    val refl = find[Constant.Inductive](eqName) match
-      case Some(Constant.Inductive(sig = Signature(_, List(u), tpe), ctors = List(reflName))) =>
+    // Keep a missing Eq distinct from a malformed one so Env.add can detect a forward reference.
+    val refl = constant(eqName).flatMap:
+      case Constant.Inductive(sig = Signature(_, List(u), tpe), ctors = List(reflName)) =>
         val alpha = alphaAt(u)
         if tpe != Expr.pis(Vector(alpha), arrow(alpha, arrow(alpha, Prop))) then
           invalid("Eq has an unexpected type")

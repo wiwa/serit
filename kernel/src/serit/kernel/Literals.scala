@@ -1,147 +1,45 @@
 package serit.kernel
 
-import scala.collection.mutable
+import java.nio.charset.StandardCharsets.UTF_8
+
+import scala.collection.immutable.ArraySeq
 
 import Expr.*
 
-/** A literal abbreviates a term built from prelude constants, such as `Nat.succ Nat.zero` or
-  * `String.ofList []`. Check the required declarations before expanding it. Arithmetic also assumes
-  * that operations compute as in Lean's prelude (see [[arithmetic]]).
+/** Types, reductions and constructor forms of literals. [[Prelude]] checks the declarations
+  * required by each rule. Native operations assume the standard definitions.
   */
 private[kernel] object Literals:
   import Check.flatMapSome
+  import Prelude.{Part, requireForLiteral}
   import Reduce.whnf
 
-  // The enum factory widens the result to Expr. These constants need the name field of Const.
-  private def const(name: String*): Const = new Const(Name(name*), Nil)
   private def lit(n: BigInt): Expr = Lit(Literal.Nat(n))
-  private def function(domains: Expr*)(result: Expr): Expr =
-    domains.foldRight(result)(Pi(Name("x"), _, _))
-  private def typeAt(level: Level): Expr = Sort(Level.Succ(level))
-
-  private val nat = const("Nat")
-  private val zero = const("Nat", "zero")
-  private val succ = const("Nat", "succ")
-  private val bool = const("Bool")
-  private val boolFalse = const("Bool", "false")
-  private val boolTrue = const("Bool", "true")
-  private val string = const("String")
-  private val stringOfList = const("String", "ofList")
-  private val char = const("Char")
-  private val charOfNat = const("Char", "ofNat")
-  private val (list, listNil, listCons) = (Name("List"), Name("List", "nil"), Name("List", "cons"))
-
-  private def listOf(level: Level, element: Expr): Expr = App(Const(list, List(level)), element)
-  private val chars = listOf(Level.Zero, char)
-  private val nil = App(Const(listNil, List(Level.Zero)), char)
-  private val cons = App(Const(listCons, List(Level.Zero)), char)
-
-  private enum Part derives CanEqual:
-    case Naturals
-
-    case Booleans
-
-    case Strings
-
-    /** The operation's type is checked. Its computation is trusted (see [[arithmetic]]). */
-    case Operation(name: Name, result: Const)
-
-  private final case class Ask(name: Name, asInLean: Constant => Boolean)
-
-  /** Prelude checks stay valid as the environment grows because names cannot be redeclared. */
-  final class Known:
-    private[Literals] val parts = mutable.HashSet.empty[Part]
-
-  /** Decline a shortcut if a required declaration is missing or has the wrong shape. Lean reduces
-    * by name. con-leche supplies `Nat` itself and declines unfamiliar string signatures.
-    * TODO(disagreement): use the general rules where the prelude rule is only a shortcut.
-    */
-  private def require(part: Part)(using Checker): Check[Unit] =
-    val known = memo.prelude.parts
-    if known(part) then Check.ok
-    else
-      asks(part).find(ask => !stated.get(ask.name).exists(ask.asInLean)) match
-        case Some(ask) => Left(KernelError.ForeignPrelude(ask.name))
-        case None      =>
-          known += part
-          Check.ok
-
-  /** Reject a literal with a missing dependency because its expansion would be ill typed. Lean
-    * assigns it a type anyway. con-leche supplies `Nat` and declines strings with missing
-    * dependencies. TODO(disagreement): revisit if Lean changes what literals denote.
-    */
-  private def requireForLiteral(part: Part)(using Checker): Check[Unit] =
-    asks(part).find(ask => stated.get(ask.name).isEmpty) match
-      case Some(ask) => Left(KernelError.UnknownConstant(ask.name))
-      case None      => require(part)
-
-  private def asks(part: Part): List[Ask] = part match
-    case Part.Naturals => dataType(nat, zero -> nat, succ -> function(nat)(nat))
-    case Part.Booleans => dataType(bool, boolFalse -> bool, boolTrue -> bool)
-    case Part.Strings  =>
-      asks(Part.Naturals) ++ List(
-        typed(string, typeAt(Level.Zero)),
-        typed(char, typeAt(Level.Zero)),
-        typed(charOfNat, function(nat)(char)),
-        typedAt(list)(u => function(typeAt(u))(typeAt(u))),
-        // List.nil.{u} : {α : Type u} → List α
-        typedAt(listNil)(u => Pi(Name("α"), typeAt(u), listOf(u, BVar(0)))),
-        // List.cons.{u} : {α : Type u} → α → List α → List α
-        typedAt(listCons): u =>
-          Pi(Name("α"), typeAt(u), function(BVar(0), listOf(u, BVar(1)))(listOf(u, BVar(2)))),
-        typed(stringOfList, function(chars)(string))
-      )
-    case Part.Operation(name, result) =>
-      val ofResult = if result == nat then Nil else asks(Part.Booleans)
-      asks(Part.Naturals) ++ ofResult :+ typed(new Const(name, Nil), function(nat, nat)(result))
-
-  /** Match the signature structurally, with no universe parameters. */
-  private def typed(constant: Const, tpe: Expr): Ask =
-    Ask(constant.name, _.sig == Signature(constant.name, Nil, tpe))
-
-  /** Allow any name for the single universe parameter in `tpe`. */
-  private def typedAt(name: Name)(tpe: Level => Expr): Ask =
-    Ask(
-      name,
-      _.sig match
-        case Signature(_, List(u), declared) => declared == tpe(Level.Param(u))
-        case _                               => false
-    )
-
-  /** Check the inductive declaration and constructor order. A definition with the signature of
-    * `Nat.succ` could return zero on every input, contradicting literal reduction.
-    */
-  private def dataType(tpe: Const, ctors: (Const, Expr)*): List[Ask] =
-    val ofType = Ask(
-      tpe.name,
-      {
-        case declared: Constant.Inductive =>
-          declared.sig == Signature(tpe.name, Nil, typeAt(Level.Zero))
-          && declared.numParams == 0 && declared.numIndices == 0 && declared.numNested == 0
-          && declared.all == List(tpe.name)
-          && declared.ctors == ctors.toList.map((ctor, _) => ctor.name)
-        case _ => false
-      }
-    )
-    val ofCtors = ctors.toList.zipWithIndex.map:
-      case ((ctor, ctorType), index) =>
-        Ask(
-          ctor.name,
-          {
-            case declared: Constant.Constructor =>
-              declared.sig == Signature(ctor.name, Nil, ctorType)
-              && declared.induct == tpe.name && declared.index == index
-            case _ => false
-          }
-        )
-    ofType :: ofCtors
-  end dataType
 
   def natType(using Checker): Check[Checked] =
-    requireForLiteral(Part.Naturals).map(_ => Checked.declared(nat))
+    requireForLiteral(Part.Naturals).map(_ => Checked.declared(Prelude.nat))
 
-  def stringType(using Checker): Check[Checked] =
-    requireForLiteral(Part.Strings).map(_ => Checked.declared(string))
+  def stringType(text: String)(using Checker): Check[Checked] =
+    // A host-constructed string can contain a lone surrogate. Encoding it would silently
+    // replace it with a different character.
+    if text.codePoints.anyMatch(c => c >= 0xd800 && c <= 0xdfff) then
+      Left(
+        KernelError
+          .InvalidDeclaration(Prelude.string.name, "a string contains an unpaired surrogate")
+      )
+    else
+      val part = stated.rules match
+        case Rules.Lean438 => Part.Strings
+        case Rules.Lean436 => Part.LegacyStrings
+      requireForLiteral(part).map(_ => Checked.declared(Prelude.string))
+
+  def byteArrayType(using Checker): Check[Checked] =
+    if stated.rules == Rules.Lean436 then
+      Left(
+        KernelError
+          .InvalidDeclaration(Prelude.byteArray.name, "byte array literals require Lean 4.38")
+      )
+    else requireForLiteral(Part.ByteArrays).map(_ => Checked.declared(Prelude.byteArray))
 
   /** Lean's default size limit for a numeral, in bytes. */
   private val maxBytes = 128L * 1024 * 1024
@@ -163,14 +61,14 @@ private[kernel] object Literals:
   /** Arithmetic also accepts the constructor `Nat.zero` as the literal 0. */
   def natValue(e: Expr)(using Checker): Check[Option[BigInt]] = e match
     case Lit(Literal.Nat(n)) => Right(Some(n))
-    case `zero`              => require(Part.Naturals).map(_ => Some(BigInt(0)))
+    case Prelude.zero        => Prelude.require(Part.Naturals).map(_ => Some(BigInt(0)))
     case _                   => Right(None)
 
   /** A positive numeral and an explicit successor both expose a predecessor. */
   def pred(e: Checked)(using Checker): Check[Option[Checked]] = e match
-    case Lit(Literal.Nat(n)) if n > 0 => Right(Some(Checked.number(n - 1)))
-    case Checked.App(`succ`, of)      => require(Part.Naturals).map(_ => Some(of))
-    case _                            => Right(None)
+    case Lit(Literal.Nat(n)) if n > 0  => Right(Some(Checked.number(n - 1)))
+    case Checked.App(Prelude.succ, of) => Prelude.require(Part.Naturals).map(_ => Some(of))
+    case _                             => Right(None)
 
   /** Arithmetic checks the operations' types and trusts their definitions. With a redefined
     * operation, computing on literals can disagree with unfolding, allowing a proof of `False`.
@@ -212,7 +110,7 @@ private[kernel] object Literals:
 
   private final case class Operation(part: Part, compute: (BigInt, BigInt) => Check[Expr]):
     def apply(a: BigInt, b: BigInt)(using Checker): Check[Expr] =
-      require(part).flatMap(_ => compute(a, b))
+      Prelude.require(part).flatMap(_ => compute(a, b))
 
   private val operations: Map[Name, Operation] =
     def named(operation: String, result: Const)(
@@ -222,18 +120,59 @@ private[kernel] object Literals:
       val part = Part.Operation(name, result)
       name -> Operation(part, compute)
     val onNumbers = arithmetic.map: (operation, compute) =>
-      named(operation, nat)((a, b) => compute(a, b).flatMap(sized))
+      named(operation, Prelude.nat)((a, b) => compute(a, b).flatMap(sized))
     val onTruth = comparisons.map: (operation, compare) =>
-      named(operation, bool)((a, b) => Right(if compare(a, b) then boolTrue else boolFalse))
+      named(operation, Prelude.bool)((a, b) =>
+        Right(if compare(a, b) then Prelude.boolTrue else Prelude.boolFalse)
+      )
     onNumbers ++ onTruth
 
-  /** Reduce a supported `Nat` operation when its operands evaluate to numerals. */
-  def reduceNat(e: Checked)(using Checker): Check[Option[Checked]] = e match
-    case Checked.App(`succ`, arg) =>
+  private def bytesOf(e: Checked)(using Checker): Check[Option[ArraySeq[Byte]]] =
+    whnf(e).map:
+      case Lit(Literal.Bytes(bytes)) => Some(bytes)
+      case _                         => None
+
+  /** Byte arrays compute on their literal form. Materialize the list only for a projection. */
+  def project(typeName: Name, index: Int, value: Literal)(using Checker): Check[Option[Checked]] =
+    (value, index) match
+      case (Literal.Str(text), 0) if typeName == Prelude.string.name =>
+        val bytes = ArraySeq.unsafeWrapArray(text.getBytes(UTF_8))
+        byteArrayType.map(_ => Some(Checked.byteArray(bytes)))
+      case (Literal.Bytes(bytes), 0) if typeName == Prelude.byteArray.name =>
+        requireForLiteral(Part.ByteArrays).map(_ => Some(byteArrayData(bytes)))
+      case _ => Right(None)
+
+  /** The data of a byte literal is `@Array.mk UInt8 [UInt8.ofNat b₀, …]`.
+    * `Prelude.requireForLiteral(Part.ByteArrays)` checks the signatures used here.
+    */
+  private def byteArrayData(bytes: ArraySeq[Byte]): Checked =
+    def atUInt8(name: Name) = Checked.declared(App(Const(name, List(Level.Zero)), Prelude.uint8))
+    val ofNat = Checked.declared(Prelude.uint8OfNat)
+    val prepend = atUInt8(Prelude.listCons)
+    val items = bytes.foldRight(atUInt8(Prelude.listNil)): (b, rest) =>
+      val byte = Checked.applied(ofNat, List(Checked.number(b & 0xff)))
+      Checked.applied(prepend, List(byte, rest))
+    Checked.applied(atUInt8(Prelude.arrayMk), List(items))
+
+  /** Reduce a primitive operation when its operands evaluate to literals. */
+  def reduce(e: Checked)(using Checker): Check[Option[Checked]] = e match
+    case Checked.App(Prelude.size, arg) if stated.rules == Rules.Lean438 =>
+      bytesOf(arg).flatMapSome: bytes =>
+        Prelude.require(Part.Size).map(_ => Checked.number(bytes.length))
+    case Checked.App(Checked.App(Prelude.getAsNat, arg), index) if stated.rules == Rules.Lean438 =>
+      bytesOf(arg).flatMap:
+        case None        => Right(None)
+        case Some(bytes) =>
+          whnf(index)
+            .flatMap(natValue)
+            .flatMapSome: i =>
+              val value = if i < bytes.length then bytes(i.toInt) & 0xff else 0
+              Prelude.require(Part.GetAsNat).map(_ => Checked.number(value))
+    case Checked.App(Prelude.succ, arg) =>
       whnf(arg)
         .flatMap(natValue)
         .flatMapSome: n =>
-          require(Part.Naturals).flatMap(_ => sized(n + 1)).map(e.reducesTo)
+          Prelude.require(Part.Naturals).flatMap(_ => sized(n + 1)).map(e.reducesTo)
     case Checked.App(Checked.App(Const(name, Nil), a), b) =>
       operations.get(name) match
         case Some(compute) =>
@@ -249,19 +188,22 @@ private[kernel] object Literals:
   /** The number `n` with its outermost constructor visible. */
   def natConstructor(n: BigInt)(using Checker): Check[Checked] =
     requireForLiteral(Part.Naturals).map: _ =>
-      if n == 0 then Checked.declared(zero)
-      else Checked.applied(Checked.declared(succ), List(Checked.number(n - 1)))
+      if n == 0 then Checked.declared(Prelude.zero)
+      else Checked.applied(Checked.declared(Prelude.succ), List(Checked.number(n - 1)))
 
   /** Recognises the syntax of `Bool.true` without validating its declaration. */
-  def isTrue(name: Name, levels: List[Level]): Boolean = name == boolTrue.name && levels.isEmpty
+  def isTrue(name: Name, levels: List[Level]): Boolean =
+    name == Prelude.boolTrue.name && levels.isEmpty
 
+  /** Lean 4.36 expands a string as `String.ofList` applied to a list of characters. */
   def stringConstructor(s: String)(using Checker): Check[Checked] =
-    requireForLiteral(Part.Strings).map(_ => writeString(s))
+    requireForLiteral(Part.LegacyStrings).map(_ => writeString(s))
 
   private def writeString(s: String): Checked =
-    // Part.Strings checks the domains for Checked.applied. In particular, Char.ofNat takes a Nat.
-    val (ofNat, ofList) = (Checked.declared(charOfNat), Checked.declared(stringOfList))
-    val (empty, prepend) = (Checked.declared(nil), Checked.declared(cons))
+    // Part.LegacyStrings checks the domains. In particular, Char.ofNat takes a Nat.
+    val (ofNat, ofList) =
+      (Checked.declared(Prelude.charOfNat), Checked.declared(Prelude.stringOfList))
+    val (empty, prepend) = (Checked.declared(Prelude.nil), Checked.declared(Prelude.cons))
     val written = s.codePoints.toArray.foldRight(empty): (codePoint, rest) =>
       val character = Checked.applied(ofNat, List(Checked.number(codePoint)))
       Checked.applied(prepend, List(character, rest))
@@ -269,10 +211,10 @@ private[kernel] object Literals:
 
   /** Recognises `String.ofList` by name. [[stringConstructor]] checks its signature. */
   def writesStrings(name: Name, levels: List[Level]): Boolean =
-    name == stringOfList.name && levels.isEmpty
+    name == Prelude.stringOfList.name && levels.isEmpty
 
-  /** Expose a literal's outer constructor for a projection or recursor. */
-  def toConstructor(e: Checked)(using Checker): Check[Checked] = e match
+  /** Lean 4.36 exposes a literal's constructor for a projection or recursor. */
+  def legacyConstructor(e: Checked)(using Checker): Check[Checked] = e match
     case Lit(Literal.Nat(n)) => natConstructor(n)
     case Lit(Literal.Str(s)) => stringConstructor(s).flatMap(whnf)
     case _                   => Right(e)

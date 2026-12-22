@@ -1,7 +1,23 @@
 package serit.kernel
 
-/** One member of a mutual inductive declaration. */
-final case class InductiveType(name: Name, tpe: Expr, ctors: List[(Name, Expr)]) derives CanEqual
+/** Per-family choices in an inductive declaration. The kernel checks that each requested feature is
+  * permitted, including agreement on the shared flags in a mutual block.
+  */
+final case class InductiveFlags(
+    isImpredicative: Boolean = false,
+    isK: Boolean = false,
+    hasProjections: Boolean = false,
+    hasEta: Boolean = false,
+    hasLargeElim: Boolean = false
+) derives CanEqual
+
+/** Lean 4.38 requires flags on every family. Lean 4.36 requires them to be absent. */
+final case class InductiveType(
+    name: Name,
+    tpe: Expr,
+    ctors: List[(Name, Expr)],
+    flags: Option[InductiveFlags] = None
+) derives CanEqual
 
 /** The block must contain at least one type. Its types and constructors share the first `numParams`
   * arguments.

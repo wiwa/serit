@@ -9,28 +9,20 @@ import Expr.*
 private[kernel] object DefEq:
   import Check.{and, flatMapSome, or, orTry}
   import Infer.{isProposition, proofPlaces, typeOf}
-  import Reduce.{
-    Unfoldable,
-    constructorApp,
-    field,
-    structureCtor,
-    unfold,
-    unfoldable,
-    whnf,
-    whnfCore
-  }
+  import Reduce.{Unfoldable, field, unfold, unfoldable, whnf, whnfCore}
 
   final class Known:
     /** Algorithmic equality can fail transitivity, so two cached pairs cannot justify a third. */
     private[DefEq] val equal = mutable.HashSet.empty[(Checked, Checked)]
 
-    /** A failed shortcut for `f as` and `f bs` can be skipped on the next visit. Unfolding `f` may
-      * still give equal results, for example if `f` ignores an argument.
+    /** Skip congruence and unfold on the next visit. The shortcut failed or was skipped, so we
+      * cannot conclude that the arguments differ.
       */
-    private[DefEq] val argsDiffered = mutable.HashSet.empty[(Checked, Checked)]
+    private[DefEq] val skipArgComparison = mutable.HashSet.empty[(Checked, Checked)]
 
-  /** The order follows Lean because evaluation cost depends on which rule runs first. Proof
-    * arguments are skipped under the conditions in [[sameArgsOf]].
+  /** As in Lean 4.38, try [[reflectsTrue]] and proof irrelevance before `whnfCore`. Two shortcuts
+    * specific to serit are [[sameArgsOf]] for proof arguments and [[ignoresArgument]] for
+    * unfolding.
     *
     * In an optional comparison, `Some(false)` settles inequality. A Boolean shortcut such as
     * [[reflectsTrue]] returns `false` to let the next rule try.
@@ -46,16 +38,18 @@ private[kernel] object DefEq:
       case Some(equal) => Right(equal)
       case None        =>
         reflectsTrue(t, s).or:
-          // If a and b are equal, comparing f a with f b can avoid expanding f on both sides.
-          for
-            tn <- whnfCore(t, cheapProj = true)
-            sn <- whnfCore(s, cheapProj = true)
-            afterReducing = if tn != t || sn != s then quick(tn, sn) else Right(None)
-            decision <- afterReducing.orTry(proofIrrelevant(tn, sn))
-            equal <- decision match
-              case Some(value) => Right(value)
-              case None        => lazyDelta(tn, sn)
-          yield equal
+          // A proof need not have a weak head normal form.
+          proofIrrelevant(t, s).flatMap:
+            case Some(equal) => Right(equal)
+            case None        =>
+              for
+                tn <- whnfCore(t, cheapProj = true)
+                sn <- whnfCore(s, cheapProj = true)
+                decision <- if tn != t || sn != s then quick(tn, sn) else Right(None)
+                equal <- decision match
+                  case Some(value) => Right(value)
+                  case None        => lazyDelta(tn, sn)
+              yield equal
 
   /** Try the terms as written before reducing either head. */
   private def quick(t: Checked, s: Checked)(using Checker): Check[Option[Boolean]] =
@@ -129,7 +123,7 @@ private[kernel] object DefEq:
     case Stuck
 
   @tailrec private def lazyDelta(t: Checked, s: Checked)(using Checker): Check[Boolean] =
-    natOffset(t, s).orTry(natArithmetic(t, s)) match
+    natOffset(t, s).orTry(primitive(t, s)) match
       case Left(error)        => Left(error)
       case Right(Some(equal)) => Right(equal)
       case Right(None)        =>
@@ -142,16 +136,16 @@ private[kernel] object DefEq:
   /** Try literal arithmetic before unfolding. As in Lean, terms with free variables require eager
     * mode for this equality shortcut. [[whnf]] can try arithmetic in either mode.
     */
-  private def natArithmetic(t: Checked, s: Checked)(using
+  private def primitive(t: Checked, s: Checked)(using
       checker: Checker
   ): Check[Option[Boolean]] =
     if (t.info.hasFVars || s.info.hasFVars) && !checker.eager then Right(None)
     else
       Literals
-        .reduceNat(t)
+        .reduce(t)
         .flatMap:
           case Some(value) => compare(value, s).map(Some(_))
-          case None        => Literals.reduceNat(s).flatMapSome(compare(t, _))
+          case None        => Literals.reduce(s).flatMapSome(compare(t, _))
 
   /** Compares numbers given as literals or as `Nat.succ` applications by their predecessors. */
   private def natOffset(t: Checked, s: Checked)(using Checker): Check[Option[Boolean]] =
@@ -167,7 +161,7 @@ private[kernel] object DefEq:
               case Some(a) => Literals.pred(s).flatMapSome(compare(a, _))
               case None    => Right(None)
 
-  /** Follow Lean's unfolding order. A projection can be unstuck by unfolding its structure before
+  /** Use Lean's definition heights. A projection can be unstuck by unfolding its structure before
     * the opposing definition is expanded. Equal arguments can avoid expanding either side when both
     * use the same definition.
     */
@@ -199,17 +193,35 @@ private[kernel] object DefEq:
         if order > 0 then unfolded(t, dt).flatMap(next(_, s))
         else if order < 0 then unfolded(s, ds).flatMap(next(t, _))
         else
-          sameDefArgs(t, s, dt, ds).flatMap:
+          equalByArgs(t, s, dt, ds).flatMap:
             case true  => Right(Step.Decided(true))
             case false =>
-              unfolded(t, dt).flatMap(t2 => unfolded(s, ds).flatMap(next(t2, _)))
+              // Substitution can erase the only difference. The body itself can be expensive.
+              val left = unfold(t, dt)
+              val right = unfold(s, ds)
+              if left == right then Right(Step.Decided(true))
+              else
+                whnfCore(left, cheapProj = true).flatMap: t2 =>
+                  whnfCore(right, cheapProj = true).flatMap(next(t2, _))
     end match
   end unfoldStep
 
-  /** A failed argument comparison is memoized so unfolding does not repeat it. Lean tries this
-    * shortcut only for applied definitions with a height.
+  /** For `f x := g (h x)`, try unfolding first if `g` discards its argument. Follow only decreasing
+    * heights so even a cycle in an unchecked declaration terminates. This is a hint to unfold. The
+    * reducts must still compare equal.
     */
-  private def sameDefArgs(
+  @tailrec private def ignoresArgument(fn: Constant)(using Checker): Boolean = fn match
+    case Constant.Definition(_, Lam(_, _, body), _) if body.isClosed  => true
+    case Constant.Definition(_, Lam(_, _, App(Const(name, _), _)), _) =>
+      stated.get(name) match
+        case Some(next) if next.unfoldPriority < fn.unfoldPriority => ignoresArgument(next)
+        case _                                                     => false
+    case _ => false
+
+  /** Try congruence before unfolding two applications of the same definition with a height. A false
+    * result leaves unfolding to the caller.
+    */
+  private def equalByArgs(
       t: Checked,
       s: Checked,
       dt: Unfoldable,
@@ -222,18 +234,23 @@ private[kernel] object DefEq:
       case (App(_, _), App(_, _)) => true
       case _                      => false
     val worthTrying = dt.constant.name == ds.constant.name && hasHeight && bothApplied
-    if !worthTrying || memo.equalities.argsDiffered((t, s)) then Right(false)
+    if !worthTrying || memo.equalities.skipArgComparison((t, s)) then Right(false)
     else
       // Lean tries the last arguments first. The first mismatch determines the cost of failure.
       val (Checked.Apps(_, tArgs), Checked.Apps(_, sArgs)) = (t, s)
       val checked =
-        if Level.same(dt.head.levels, ds.head.levels) then
-          sameArgsOf(dt.constant, tArgs, sArgs, lastFirst = true)
-        else Right(false)
+        if !Level.same(dt.head.levels, ds.head.levels) then Right(false)
+        // Equal levels can have different syntax. Only identical heads guarantee that
+        // dropping the argument leaves structurally identical bodies.
+        else if dt.head == ds.head && tArgs.sizeIs == 1 && sArgs.sizeIs == 1 &&
+          ignoresArgument(dt.constant)
+        then Right(false)
+        else sameArgsOf(dt.constant, tArgs, sArgs, lastFirst = true)
       checked.map: equal =>
-        if !equal then memo.equalities.argsDiffered += ((t, s))
+        if !equal then memo.equalities.skipArgComparison += ((t, s))
         equal
-  end sameDefArgs
+    end if
+  end equalByArgs
 
   /** Once neither head can unfold, try the remaining rules in Lean's order. */
   private def compareStuck(t: Checked, s: Checked)(using Checker): Check[Boolean] =
@@ -242,18 +259,7 @@ private[kernel] object DefEq:
       whnfCore(t).flatMap: tn =>
         whnfCore(s).flatMap: sn =>
           if tn != t || sn != s then compare(tn, sn)
-          else
-            sameApplication(t, s)
-              .or(eta(t, s))
-              .or(eta(s, t))
-              .or(etaStruct(t, s))
-              .or(etaStruct(s, t))
-              .or:
-                stringExpansion(t, s)
-                  .orTry(stringExpansion(s, t))
-                  .flatMap:
-                    case Some(equal) => Right(equal)
-                    case None        => unitLike(t, s)
+          else sameApplication(t, s).or(Eta.equal(t, s))
 
   private def sameAtom(t: Checked, s: Checked)(using Checker): Check[Boolean] = (t, s) match
     case (Const(a, us), Const(b, vs))                   => Right(a == b && Level.same(us, vs))
@@ -292,50 +298,4 @@ private[kernel] object DefEq:
           case _ => sameArgs(tArgs, sArgs)
     case _ => Right(false)
 
-  /** If only `t` is a lambda, compare it with the eta expansion `fun x => s x`. */
-  private def eta(t: Checked, s: Checked)(using Checker): Check[Boolean] = (t, s) match
-    case (Lam(_, _, _), Lam(_, _, _)) => Right(false)
-    case (Lam(_, _, _), _)            =>
-      typeOf(s)
-        .flatMap(whnf(_))
-        .flatMap:
-          case Checked.Pi(name, domain, _) => isDefEq(t, Checked.etaExpansion(s, name, domain))
-          case _                           => Right(false)
-    case _ => Right(false)
-
-  /** Structure eta compares the fields of the constructor application `s` with the projections of
-    * `t` at the same type. For proofs, proof irrelevance already settles equality and projecting
-    * data would be unsound.
-    */
-  private def etaStruct(t: Checked, s: Checked)(using Checker): Check[Boolean] =
-    constructorApp(s) match
-      case Some((ctor, args))
-          if args.length == ctor.numParams + ctor.numFields &&
-            structureCtor(ctor.induct).isDefined =>
-        typeOf(t).flatMap: tpe =>
-          typeOf(s)
-            .flatMap(isDefEq(tpe, _))
-            .and(isProposition(tpe).map(!_))
-            .and:
-              Check.all(args.iterator.drop(ctor.numParams).zipWithIndex): (arg, i) =>
-                isDefEq(Checked.projection(ctor.induct, i, t), arg)
-      case _ => Right(false)
-
-  /** Expand a string literal only when the other side already uses `String.ofList`. */
-  private def stringExpansion(t: Checked, s: Checked)(using Checker): Check[Option[Boolean]] =
-    (t, s) match
-      case (Lit(Literal.Str(text)), App(Const(name, levels), _))
-          if Literals.writesStrings(name, levels) =>
-        Literals.stringConstructor(text).flatMap(whnf(_)).flatMap(compare(_, s)).map(Some(_))
-      case _ => Right(None)
-
-  /** Any two terms of a structure type without fields are equal, if their types are. */
-  private def unitLike(t: Checked, s: Checked)(using Checker): Check[Boolean] =
-    typeOf(t)
-      .flatMap(whnf(_))
-      .flatMap: tType =>
-        tType.head match
-          case Const(name, _) if structureCtor(name).exists(_.numFields == 0) =>
-            typeOf(s).flatMap(compare(tType, _))
-          case _ => Right(false)
 end DefEq

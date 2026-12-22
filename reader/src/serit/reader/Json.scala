@@ -17,8 +17,8 @@ object Json:
     case Malformed(reason: String)
     case Unsupported(what: String)
 
-  def parse(text: String): Either[Failure, Json] =
-    val parser = Parser(text)
+  def parse(text: String, replaceUnpaired: Boolean = false): Either[Failure, Json] =
+    val parser = Parser(text, replaceUnpaired)
     parser
       .value()
       .flatMap: value =>
@@ -26,7 +26,7 @@ object Json:
         else Left(Failure.Malformed(s"unexpected text at column ${parser.column}"))
 
   /** A cursor over one line of JSON. */
-  private final class Parser(text: String):
+  private final class Parser(text: String, replaceUnpaired: Boolean):
     private var pos = 0
 
     private def malformed(reason: String): Left[Failure, Nothing] = Left(Failure.Malformed(reason))
@@ -40,7 +40,8 @@ object Json:
       pos == text.length
 
     private def skipSpace(): Unit =
-      while pos < text.length && text(pos).isWhitespace do pos += 1
+      def space(c: Char) = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+      while pos < text.length && space(text(pos)) do pos += 1
 
     private def expect(c: Char): Either[Failure, Unit] =
       if pos == text.length then unexpectedEnd
@@ -60,13 +61,18 @@ object Json:
       if pos == text.length then unexpectedEnd
       else
         text(pos) match
-          case '{' => sequence('}')(field).map(fields => Obj(fields.toMap))
+          case '{' =>
+            sequence('}')(field).flatMap: fields =>
+              val record = fields.toMap
+              if record.size == fields.length then Right(Obj(record))
+              else malformed("duplicate key in a JSON object")
           case '[' => sequence(']')(value).map(Arr(_))
           case '"' => string().map(Str(_))
           case 't' => word("true", Bool(true))
           case 'f' => word("false", Bool(false))
           case 'n' => word("null", Null)
           case _   => number()
+    end value
 
     private def number(): Either[Failure, Json] =
       val start = pos
@@ -120,9 +126,7 @@ object Json:
             out += c
             escapedString(out)
 
-    /** Each `\u` escape encodes one UTF-16 unit. Match `escapedChar` in `Lean.Data.Json.Parser` by
-      * combining surrogate pairs and replacing each unpaired surrogate with U+FFFD.
-      */
+    /** Each `\u` escape encodes one UTF-16 unit. */
     private def escape(): Either[Failure, String] =
       if pos == text.length then unexpectedEnd
       else
@@ -137,11 +141,11 @@ object Json:
           case 't'                    => Right("\t")
           case 'u'                    =>
             unitAt(pos) match
-              case Some(unit) => Right(readSurrogates(unit))
+              case Some(unit) => readSurrogates(unit)
               case None       => malformed(s"bad \\u escape at column $column")
           case c => malformed(s"bad escape '\\$c' at column $pos")
 
-    private def readSurrogates(unit: Char): String =
+    private def readSurrogates(unit: Char): Either[Failure, String] =
       pos += 4
       val second =
         if unit.isHighSurrogate && text.startsWith("\\u", pos) then
@@ -150,8 +154,10 @@ object Json:
       second match
         case Some(low) =>
           pos += 6
-          s"$unit$low"
-        case None => if unit.isSurrogate then "\ufffd" else unit.toString
+          Right(s"$unit$low")
+        case None if !unit.isSurrogate => Right(unit.toString)
+        case None if replaceUnpaired   => Right("\ufffd")
+        case None                      => malformed(s"unpaired surrogate at column ${column - 6}")
 
     /** Lean requires four ASCII hex digits. Java's `Character.digit` accepts other scripts too. */
     private def unitAt(at: Int): Option[Char] =

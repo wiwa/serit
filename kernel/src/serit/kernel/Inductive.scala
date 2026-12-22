@@ -5,7 +5,7 @@ import scala.collection.mutable
 
 import Expr.*
 import DefEq.isDefEq
-import Infer.{check, requireSort, sortOf}
+import Infer.sortOf
 import Reduce.whnf
 
 /** Checks declarations of inductive types and generates their recursors.
@@ -17,6 +17,8 @@ private[kernel] object Inductive:
   /** [[Nested.flatten]] translates nested occurrences into a mutual block. */
   def constants(decl: InductiveDecl)(using Checker): Check[List[Constant]] =
     if decl.types.isEmpty then invalid(Name.Anonymous, "the declaration has no types")
+    else if stated.rules == Rules.Lean436 && decl.types.exists(_.flags.isDefined) then
+      invalid(decl.types.head.name, "these rules infer inductive features")
     else
       for
         _ <- requireUniformOccurrences(decl)
@@ -24,70 +26,6 @@ private[kernel] object Inductive:
         generated <- mutual(flat.decl, flat.numNested)
         restored <- flat.restore(generated)
       yield restored
-
-  /** Validate generated types and type preservation of the recursor rules independently of
-    * generation. All constants of the declaration must already be in scope.
-    */
-  def requireSound(generated: Constant)(using Checker): Check[Unit] = generated match
-    case ctor: Constant.Constructor => requireSort(ctor.sig.tpe).map(_ => ())
-    case rec: Constant.Recursor     => requireSort(rec.sig.tpe).flatMap(requireSoundRules(rec, _))
-    case _                          => Check.ok
-
-  private def requireSoundRules(rec: Constant.Recursor, recType: Checked)(using
-      Checker
-  ): Check[Unit] =
-    val numShared = rec.numParams + rec.numMotives + rec.numMinors
-    val binders = telescope(recType, atMost = numShared + rec.numIndices + 1).fvars
-    if binders.length <= numShared + rec.numIndices then invalid(rec.name, "its type is too short")
-    else
-      val shared = binders.take(numShared)
-      // The major premise gives the constructors' family and parameters, including for
-      // auxiliary recursors whose parameters differ from the declaration's own.
-      val Checked.Apps(majorHead, majorArgs) = Checked.typeOf(binders.last)
-      majorHead match
-        case Const(_, levels) =>
-          Check.each(rec.rules)(requireSoundRule(rec, _, levels, shared, majorArgs))
-        case _ => invalid(rec.name, "its major premise is not of an inductive type")
-  end requireSoundRules
-
-  private def requireSoundRule(
-      rec: Constant.Recursor,
-      rule: RecursorRule,
-      levels: List[Level],
-      shared: Vector[FVar],
-      majorArgs: List[Checked]
-  )(using Checker): Check[Unit] =
-    val constructor = find[Constant.Constructor](rule.ctor).toRight(
-      KernelError.InvalidInductive(
-        rule.ctor,
-        s"${rec.name} has a rule for it, and it is no constructor"
-      )
-    )
-    for
-      ctor <- constructor
-      ctorParams = majorArgs.take(ctor.numParams)
-      // A faulty rule could name a constructor with different parameters.
-      applied <- check(Const(ctor.name, levels).applyTo(ctorParams))
-      opened = telescope(applied.tpe)
-      built = Const(ctor.name, levels).applyTo(ctorParams).applyTo(opened.fvars)
-      // Even a generated left-hand side must be well typed before reduction.
-      lhs <- check(
-        Const(rec.name, rec.sig.levelParams.map(Level.Param(_)))
-          .applyTo(shared)
-          .applyTo(opened.rest.args.drop(ctor.numParams))
-          .applyTo(List(built))
-      )
-      reduced <- whnf(lhs.term)
-      rhs <- check(reduced)
-      same <- isDefEq(rhs.tpe, lhs.tpe)
-      _ <- Check.require(
-        same,
-        KernelError
-          .InvalidInductive(rule.ctor, s"the rule of ${rec.name} for it does not preserve types")
-      )
-    yield ()
-    end for
-  end requireSoundRule
 
   private def invalid(name: Name, reason: String): Check[Nothing] =
     Left(KernelError.InvalidInductive(name, reason))
@@ -199,17 +137,33 @@ private[kernel] object Inductive:
   private def mutual(decl: InductiveDecl, numNested: Int)(using Checker): Check[List[Constant]] =
     openTypes(decl, numNested).flatMap: block =>
       val types = block.typeConstants
-      extending(types):
-        val constructors =
-          for
-            (tpe, family) <- decl.types.iterator.zipWithIndex
-            ((name, ctorType), index) <- tpe.ctors.iterator.zipWithIndex
-          yield (family, index, name, ctorType)
+      val constructors =
         for
-          ctors <- Check.traverse(constructors)(block.openCtor(_, _, _, _))
-          ctorConstants = ctors.map(block.ctorConstant)
-          recursors <- extending(ctorConstants)(block.recursors(ctors))
-        yield types ++ ctorConstants ++ recursors
+          (tpe, family) <- decl.types.iterator.zipWithIndex
+          ((name, ctorType), index) <- tpe.ctors.iterator.zipWithIndex
+        yield (family, index, name, ctorType)
+      for
+        // Constructor checking may use the family signatures, but cannot assume the very
+        // projection and eta rules that the constructors must justify.
+        ctors <- extending(types.map(t => Constant.Axiom(t.sig))):
+          Check.traverse(constructors)(block.openCtor(_, _, _, _))
+        ctorConstants = ctors.map(block.ctorConstant)
+        elimination <- extending(types ++ ctorConstants):
+          // Reserve I.rec even for an auxiliary type whose recursor gets another name.
+          types.iterator.map(_.name.str("rec")).find(stated.contains) match
+            case Some(name) => Left(KernelError.AlreadyDeclared(name))
+            case None       =>
+              stated.rules match
+                case Rules.Lean438 => Elimination.check(types, ctorConstants, block.level)
+                case Rules.Lean436 =>
+                  Elimination.infer(
+                    block.level,
+                    types.sizeIs > 1,
+                    ctors.map(c => (c.fields, c.indices))
+                  )
+        recursors = block.recursors(ctors, elimination)
+      yield types ++ ctorConstants ++ recursors
+      end for
 
   private type OpenedType = (params: Vector[FVar], indices: Vector[FVar], level: Level)
 
@@ -244,11 +198,7 @@ private[kernel] object Inductive:
           case Left(error)  => Left(error)
       Decls
         .requireSignature(Signature(tpe.name, decl.levelParams, tpe.tpe))
-        .flatMap: checkedType =>
-          // Lean reserves `I.rec` even for an auxiliary type whose recursor gets another name.
-          val recName = tpe.name.str("rec")
-          if stated.contains(recName) then Left(KernelError.AlreadyDeclared(recName))
-          else go(checkedType, Vector.empty, Vector.empty)
+        .flatMap(go(_, Vector.empty, Vector.empty))
     end open
 
     open(decl.types.head, shared = None).flatMap: first =>
@@ -290,10 +240,16 @@ private[kernel] object Inductive:
       decl: InductiveDecl,
       numNested: Int,
       params: Vector[FVar],
-      level: Level,
+      val level: Level,
       families: Vector[Family]
   ):
     private val levels = decl.levelParams.map(Level.Param(_))
+
+    // openCtor skips the field universe bound for an impredicative family.
+    // Elimination.check later requires flags in 3.2 and rejects impredicativity outside Prop.
+    private val impredicative = decl.types.head.flags match
+      case Some(flags) => flags.isImpredicative
+      case None        => level.isZero // Lean 4.36 treats every proposition as impredicative.
 
     /** Only the original families appear in the exported `all` field. */
     private val declared = families.dropRight(numNested).map(_.name).toList
@@ -313,13 +269,15 @@ private[kernel] object Inductive:
           && !itsIndices.exists(occursIn)
       )((family, itsIndices))
 
-    def typeConstants: List[Constant] =
+    def typeConstants: List[Constant.Inductive] =
       def domains(tpe: Expr): List[Expr] = tpe match
         case Pi(_, domain, body) => domain :: domains(body)
         case _                   => Nil
       val fieldTypes = decl.types.flatMap(_.ctors.flatMap((_, ctorType) => domains(ctorType)))
       val isRec = fieldTypes.exists(occursIn)
-      val isReflexive = fieldTypes.exists(domain => domain.isInstanceOf[Pi] && occursIn(domain))
+      lazy val legacy = InductiveInfo.Legacy(
+        fieldTypes.exists(domain => domain.isInstanceOf[Pi] && occursIn(domain))
+      )
       for (tpe, family) <- decl.types.zip(families)
       yield Constant.Inductive(
         sig = Signature(tpe.name, decl.levelParams, tpe.tpe),
@@ -329,16 +287,18 @@ private[kernel] object Inductive:
         ctors = tpe.ctors.map((name, _) => name),
         numNested = numNested,
         isRec = isRec,
-        isReflexive = isReflexive
+        info = tpe.flags match
+          case Some(flags) => InductiveInfo.Explicit(flags)
+          case None        => legacy
       )
     end typeConstants
 
     /** A constructor must return its own family at the block's parameters. Each field must satisfy
-      * strict positivity and, outside `Prop`, fit in the family's universe.
+      * strict positivity and, for a predicative family, fit in its universe.
       */
     def openCtor(family: Int, index: Int, name: Name, tpe: Expr)(using Checker): Check[Ctor] =
       def openField(fieldName: Name, domain: Checked, position: Int): Check[FVar] =
-        val fits = if level.isZero then Right(true) else sortOf(domain).map(_ <= level)
+        val fits = if impredicative then Right(true) else sortOf(domain).map(_ <= level)
         fits.flatMap:
           case true  => requirePositive(name, domain).flatMap(_ => local(fieldName, domain))
           case false =>
@@ -376,7 +336,7 @@ private[kernel] object Inductive:
             case _ => invalid(name, s"it does not construct a ${families(family).name}")
     end openCtor
 
-    def ctorConstant(ctor: Ctor): Constant =
+    def ctorConstant(ctor: Ctor): Constant.Constructor =
       Constant.Constructor(
         sig = Signature(ctor.name, decl.levelParams, ctor.tpe),
         induct = families(ctor.family).name,
@@ -404,24 +364,6 @@ private[kernel] object Inductive:
       openPis(Checked.typeOf(field)).map: (args, result) =>
         target(result).map(found => RecField(field, args, found.family, found.indices))
 
-    /** A family that can live in `Prop` usually eliminates only into `Prop`. A single family can
-      * also eliminate into data if it has no constructors, or just one whose fields are proofs or
-      * fixed by the indices. In either case, elimination cannot reveal a choice of proof.
-      */
-    private def eliminatesOnlyToProp(ctors: List[Ctor])(using Checker): Check[Boolean] =
-      // A universe parameter can be instantiated at zero.
-      if level.isNonZero then Right(false)
-      else if families.length > 1 then Right(true)
-      else
-        ctors match
-          case Nil        => Right(false)
-          case List(ctor) =>
-            Check
-              .all(ctor.fields): field =>
-                sortOf(Checked.typeOf(field)).map(_.isZero || ctor.indices.contains(field))
-              .map(!_)
-          case _ => Right(true)
-
     /** Match Lean's choice of name. The stated recursor is compared up to binder names, and
       * universe parameter names are part of that comparison.
       */
@@ -439,10 +381,8 @@ private[kernel] object Inductive:
       * contributes a minor premise that builds the result from its fields and one induction
       * hypothesis per recursive field.
       */
-    def recursors(ctors: List[Ctor])(using Checker): Check[List[Constant]] =
-      eliminatesOnlyToProp(ctors).map(onlyProofs => buildRecursors(ctors, large = !onlyProofs))
-
-    private def buildRecursors(ctors: List[Ctor], large: Boolean)(using Checker): List[Constant] =
+    def recursors(ctors: List[Ctor], elimination: Elimination)(using Checker): List[Constant] =
+      val large = elimination.large
       val motiveParam = motiveLevelParam
       val recParams = if large then motiveParam :: decl.levelParams else decl.levelParams
       val recLevels = recParams.map(Level.Param(_))
@@ -476,11 +416,6 @@ private[kernel] object Inductive:
         val rhs = Expr.lams(shared ++ ctor.fields, minor.applyTo(ctor.fields).applyTo(recursed))
         RecursorRule(ctor.name, ctor.fields.length, rhs)
 
-      // With no fields to recover, the K rule needs only a check of the constructor's indices.
-      val oneCtorWithoutFields = ctors match
-        case List(only) => only.fields.isEmpty
-        case _          => false
-      val k = families.length == 1 && level.isZero && oneCtorWithoutFields
       for (family, position) <- families.toList.zipWithIndex
       yield
         val tpe = Expr.pis(
@@ -490,7 +425,8 @@ private[kernel] object Inductive:
         val rules = ctors
           .zip(minors)
           .collect:
-            case (ctor, minor) if ctor.family == position => rule(ctor, minor)
+            case (ctor, minor) if elimination.computes && ctor.family == position =>
+              rule(ctor, minor)
         Constant.Recursor(
           sig = Signature(family.recName, recParams, tpe),
           all = declared,
@@ -499,9 +435,9 @@ private[kernel] object Inductive:
           numMotives = families.length,
           numMinors = minors.length,
           rules = rules,
-          k = k
+          k = elimination.k
         )
       end for
-    end buildRecursors
+    end recursors
   end Block
 end Inductive

@@ -47,10 +47,9 @@ enum Level derives CanEqual:
 
   /** Whether this level is at most `that` under every assignment of the parameters.
     *
-    * Lean's comparison of normal forms misses `max u (imax u v) = max u v`. Splitting on `v = 0`
-    * proves it. Like con-leche, serit compares levels for all assignments. Splitting can take
-    * exponential time in the number of parameters under `imax`. TODO(disagreement): revisit if
-    * Lean's comparison changes or splitting is expensive on real exports.
+    * Lean 4.36 misses `max u (imax u v) = max u v`. Splitting on `v = 0` proves it. Like Lean 4.38,
+    * serit compares levels for all assignments. Splitting can take exponential time in the number
+    * of parameters under `imax`.
     */
   def <=(that: Level): Boolean = this == that || Level.leq(this, that, Set.empty, Set.empty)
 

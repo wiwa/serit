@@ -1,5 +1,7 @@
 package serit.kernel
 
+import scala.collection.immutable.ArraySeq
+
 /** A term typable in the current environment under its free-variable hypotheses, with no loose
   * bound variables. Reduction and definitional equality rely on this invariant. The constructors
   * below mark the points where callers must establish it.
@@ -28,6 +30,9 @@ private[kernel] object Checked:
   /** Requires `n ≥ 0` and the declaration of `Nat` checked by [[Literals]]. */
   def number(n: BigInt): Term = Expr.Lit(Literal.Nat(n))
 
+  /** Requires the declarations checked by [[Literals.byteArrayType]]. */
+  def byteArray(bytes: ArraySeq[Byte]): Term = Expr.Lit(Literal.Bytes(bytes))
+
   /** Requires a variable from [[fresh]]. A [[placeholder]] can have an unchecked type. */
   def typeOf(variable: Expr.FVar): Term = variable.tpe
 
@@ -41,8 +46,14 @@ private[kernel] object Checked:
   /** The caller must check that each argument fits the corresponding domain of `fn`. */
   def applied(fn: Term, args: Iterable[Term]): Term = fn.applyTo(args)
 
-  /** For structure eta, the type of `struct` must be an instance of `typeName` outside `Prop`. The
-    * field index is zero-based and must be in range. [[Infer]] handles proof projections.
+  /** Use a variable introduced by [[fresh]] at its checked domain. */
+  def variable(x: Expr.FVar): Term = x
+
+  /** Close a checked body over its fresh variables in binder order. */
+  def abstracted(variables: Vector[Expr.FVar], body: Term): Term = Expr.lams(variables, body)
+
+  /** Requires a type with eta and an in-range field. For proofs, the type must be predicative so
+    * that the projection cannot expose data.
     */
   def projection(typeName: Name, index: Int, struct: Term): Term =
     Expr.Proj(typeName, index, struct)
